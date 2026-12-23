@@ -1,0 +1,132 @@
+# shoji config, in i3 syntax. Copy to ~/.config/shoji/config
+#
+# Modifiers: Mod1 = alt/option, Mod4 = cmd (plain names cmd/alt/ctrl/shift work too).
+# Option is the default because a bound cmd shortcut, such as cmd+q, never
+# reaches the app.
+
+set $mod Mod1
+
+# Font for window titles (trailing number is the size).
+font pango:Menlo 12
+
+# Title bar height in points (shoji extension).
+title_height 24
+
+# Bar title template; {title} and {app} are substituted (shoji extension).
+# Renamed windows show their custom title verbatim.
+title_format "{title} - {app}"
+
+# "normal" draws title bars on split windows too (i3's default). "pixel" or
+# "none" only draws them in tabbed and stacked containers (shoji's default).
+default_border pixel
+
+# Milliseconds a tiled window takes to slide to a new frame; 0 = off
+# (shoji extension).
+animation_duration 0
+
+# Per-window rules (i3 syntax, floating-enable only). Criteria:
+#   app=    app name, exact, case-insensitive (class=/instance= also accepted)
+#   title=  window title, case-insensitive substring
+# All criteria in one rule must match.
+#for_window [app="FaceTime"] floating enable
+#for_window [title="Picture in Picture"] floating enable
+
+# Gaps (i3-gaps syntax)
+gaps inner 0
+gaps outer 0
+
+# class                 border  background text
+client.focused          #4c7899 #285577    #ffffff
+client.focused_inactive #333333 #5f676a    #ffffff
+client.unfocused        #333333 #222222    #888888
+
+# Start a terminal
+bindsym $mod+Return exec open -a Terminal
+
+# Kill focused window
+bindsym $mod+q kill
+
+# Change focus (vim keys). Arrow bindings are left out on purpose: with
+# $mod = option they would shadow macOS word navigation (opt+left/right).
+# Uncomment if you want them anyway:
+bindsym $mod+h focus left
+bindsym $mod+j focus down
+bindsym $mod+k focus up
+bindsym $mod+l focus right
+#bindsym $mod+Left focus left
+#bindsym $mod+Down focus down
+#bindsym $mod+Up focus up
+#bindsym $mod+Right focus right
+
+# Move focused window
+bindsym $mod+Shift+h move left
+bindsym $mod+Shift+j move down
+bindsym $mod+Shift+k move up
+bindsym $mod+Shift+l move right
+
+# Resize the focused window (the commands of i3's stock resize mode)
+bindsym $mod+Ctrl+h resize shrink width 10 px or 10 ppt
+bindsym $mod+Ctrl+j resize grow height 10 px or 10 ppt
+bindsym $mod+Ctrl+k resize shrink height 10 px or 10 ppt
+bindsym $mod+Ctrl+l resize grow width 10 px or 10 ppt
+
+# Split orientation for the next window
+bindsym $mod+b split h
+bindsym $mod+v split v
+
+# Layout modes: tabbed, stacking, and split toggling.
+# These nest: focus a tab, split inside it, toggle tabbed again inside that.
+bindsym $mod+w layout tabbed
+bindsym $mod+s layout stacking
+bindsym $mod+e layout toggle split
+
+# Fullscreen (i3-style: fills the workspace, not macOS native fullscreen)
+bindsym $mod+f fullscreen toggle
+
+# Floating
+bindsym $mod+Shift+space floating toggle
+bindsym $mod+space focus mode_toggle
+
+# Rename the focused window's title bar (shoji extension; empty input restores
+# pass-through of the app's own title)
+bindsym $mod+comma rename
+
+# Workspaces
+bindsym $mod+1 workspace number 1
+bindsym $mod+2 workspace number 2
+bindsym $mod+3 workspace number 3
+bindsym $mod+4 workspace number 4
+bindsym $mod+5 workspace number 5
+bindsym $mod+6 workspace number 6
+bindsym $mod+7 workspace number 7
+bindsym $mod+8 workspace number 8
+bindsym $mod+9 workspace number 9
+
+bindsym $mod+Shift+1 move container to workspace number 1
+bindsym $mod+Shift+2 move container to workspace number 2
+bindsym $mod+Shift+3 move container to workspace number 3
+bindsym $mod+Shift+4 move container to workspace number 4
+bindsym $mod+Shift+5 move container to workspace number 5
+bindsym $mod+Shift+6 move container to workspace number 6
+bindsym $mod+Shift+7 move container to workspace number 7
+bindsym $mod+Shift+8 move container to workspace number 8
+bindsym $mod+Shift+9 move container to workspace number 9
+
+# Displays (i3 "outputs"): each display shows its own workspace
+# workspace 9 output "DELL U2720Q" "Built-in Retina Display"
+bindsym $mod+o focus output next
+bindsym $mod+Shift+o move container to output next
+bindsym $mod+Ctrl+o move workspace to output next
+
+# Cycle workspaces
+bindsym $mod+n workspace next
+bindsym $mod+p workspace prev
+bindsym $mod+Tab workspace next
+bindsym $mod+Shift+Tab workspace prev
+bindsym $mod+grave workspace back_and_forth
+
+# workspace_auto_back_and_forth yes
+
+# Reload config / quit shoji
+bindsym $mod+Shift+c reload
+bindsym $mod+Shift+e exit

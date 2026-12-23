@@ -1,0 +1,3 @@
+import ShojiCore
+
+runShoji()

@@ -1,0 +1,77 @@
+import ApplicationServices
+import Foundation
+
+// MARK: - Quarantine
+//
+// Every private symbol, undocumented attribute and undocumented notification
+// that shoji uses is in this file.
+//
+// shoji doesn't call SkyLight or CGS functions. The window server rejects
+// the ones that move another app's windows unless the caller is code injected
+// into Dock.app, and injecting requires partly disabling SIP.
+
+/// Private HIServices function. Writes the `CGWindowID` of an AX window
+/// element to `windowID`.
+@_silgen_name("_AXUIElementGetWindow")
+private func _AXUIElementGetWindow(_ element: AXUIElement,
+                                   _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
+
+enum Quarantine {
+    /// An undocumented distributed notification, posted when the screen
+    /// unlocks.
+    static let screenUnlocked = Notification.Name("com.apple.screenIsUnlocked")
+
+    /// The `CGWindowID` of an AX window element, or nil if the call fails.
+    ///
+    /// Chromium-based apps replace the AX element of a window that is still
+    /// open; the `CGWindowID` doesn't change. Without the ID, the caller
+    /// can't match a new element to a window that it already manages.
+    static func windowID(of element: AXUIElement) -> UInt32? {
+        var id: CGWindowID = 0
+        guard _AXUIElementGetWindow(element, &id) == .success, id != 0 else { return nil }
+        return id
+    }
+
+    /// Undocumented attribute of an app's AX element. While it's true, AppKit
+    /// animates every window move and resize made through AX. VoiceOver and
+    /// other assistive clients set it.
+    private static let enhancedUserInterface = "AXEnhancedUserInterface"
+
+    private static func isEnhancedUserInterfaceEnabled(app: AXUIElement) -> Bool {
+        app.attribute(enhancedUserInterface) as? Bool == true
+    }
+
+    private static func setEnhancedUserInterface(_ enabled: Bool, app: AXUIElement) {
+        AXUIElementSetAttributeValue(app, enhancedUserInterface as CFString,
+                                     enabled ? kCFBooleanTrue : kCFBooleanFalse)
+    }
+
+    /// The attribute's value for each app, and when shoji read it. A read is a
+    /// synchronous call to the app, and `withoutWindowMoveAnimation` runs on
+    /// every frame change. Main thread only.
+    private static var enhancedCache: [pid_t: (enabled: Bool, readAt: Date)] = [:]
+    /// How long a cached value is used. If the app's value becomes true in
+    /// that time, AppKit animates the frames that shoji sets on its windows.
+    private static let enhancedCacheTTL: TimeInterval = 30
+
+    /// Runs `body` with the attribute cleared for the app, then sets it
+    /// again, so the frame changes in `body` aren't animated and assistive
+    /// clients still read true.
+    static func withoutWindowMoveAnimation(pid: pid_t, _ body: () -> Void) {
+        let app = AXUIElementCreateApplication(pid)
+        let wasEnabled: Bool
+        if let cached = enhancedCache[pid], Date().timeIntervalSince(cached.readAt) < enhancedCacheTTL {
+            wasEnabled = cached.enabled
+        } else {
+            wasEnabled = isEnhancedUserInterfaceEnabled(app: app)
+            enhancedCache[pid] = (wasEnabled, Date())
+        }
+        guard wasEnabled else {
+            body()
+            return
+        }
+        setEnhancedUserInterface(false, app: app)
+        body()
+        setEnhancedUserInterface(true, app: app)
+    }
+}

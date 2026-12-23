@@ -306,7 +306,7 @@ final class WindowManager {
                target === current || backend.frontmostPid() == window.pid {
                 focus(node: node)
             } else if isVisible(target) {
-                scheduleRelayout()
+                raiseAgain()
             } else {
                 if target.focusedWindow == nil { target.recordFocus(node) }
                 park(window)
@@ -325,11 +325,9 @@ final class WindowManager {
             current.floating.append(node)
         }
         debugLog("manage: \(describe(node)) as \(node.parent != nil ? "tiled" : "FLOATING\(ruleFloats ? " (for_window rule)" : "")") on ws \(current.name), focusIt=\(focusIt)")
-        if focusIt {
-            focus(node: node)
-        } else {
-            scheduleRelayout()
-        }
+        // A new window opens in front, maybe in an inactive tab.
+        raiseAgain()
+        if focusIt { focus(node: node) }
         return node
     }
 
@@ -388,7 +386,7 @@ final class WindowManager {
         nodes[old] = nil
         assignedFrames[window] = assignedFrames.removeValue(forKey: old)
         motions[window] = motions.removeValue(forKey: old)
-        parkedUntilHidden[window] = parkedUntilHidden.removeValue(forKey: old)
+        temporarilyParked[window] = temporarilyParked.removeValue(forKey: old)
         invalidStrikes[old] = nil
         if hiddenWindows.remove(old) != nil { hiddenWindows.insert(window) }
         if lastTiled.remove(old) != nil { lastTiled.insert(window) }
@@ -417,7 +415,7 @@ final class WindowManager {
         nodes[window] = nil
         cancelMotion(window)
         assignedFrames[window] = nil
-        parkedUntilHidden[window] = nil
+        temporarilyParked[window] = nil
         hiddenWindows.remove(window)
         invalidStrikes[window] = nil
         if let id = node.windowID, nodesByWindowID[id] === node {
@@ -728,7 +726,7 @@ final class WindowManager {
                 // window back after a mouse drag moves it.
                 guard isMouseDown() else { return }
                 // The moves of a window in motion are our steps, not a drag.
-                if motions[window] == nil,
+                if motions[window] == nil, temporarilyParked[window] == nil,
                    let assigned = assignedFrames[window], let actual = backend.frame(of: window),
                    assigned.differs(from: actual, tolerance: 2) {
                     assignedFrames[window] = nil
@@ -915,11 +913,15 @@ final class WindowManager {
         }
     }
 
-    /// Windows parked until their app's hide takes effect, with the position to
-    /// restore. They're restored once the app is hidden, since a cmd-tab shows
-    /// its windows before shoji can move them.
-    private var parkedUntilHidden: [AXWindow: CGPoint] = [:]
-    var parkedUntilHiddenForTests: Set<AXWindow> { Set(parkedUntilHidden.keys) }
+    /// Windows at `parkCorner` that shoji will move back, with the position to
+    /// restore:
+    /// - A window of a workspace that left the screen, until its app's hide
+    ///   takes effect. A cmd-tab shows a hidden app's windows before shoji can
+    ///   move them.
+    /// - A window behind others (`windowsBehind`) whose app was just unhidden,
+    ///   until those in front are raised (`raiseOnceShown`).
+    private var temporarilyParked: [AXWindow: CGPoint] = [:]
+    var temporarilyParkedForTests: Set<AXWindow> { Set(temporarilyParked.keys) }
 
     /// Move the windows to the corner, in the given order.
     private func parkUntilHidden(_ windows: [AXWindow]) {
@@ -927,14 +929,14 @@ final class WindowManager {
         // failed read skip the app; its windows stay on screen until the hide.
         var busy: Set<pid_t> = []
         for window in windows {
-            guard let node = nodes[window], parkedUntilHidden[window] == nil, !node.minimized,
+            guard let node = nodes[window], temporarilyParked[window] == nil, !node.minimized,
                   !isShown(window), !busy.contains(window.pid),
                   !hiddenApps.contains(window.pid) else { continue }
             guard let origin = backend.frame(of: window)?.origin else {
                 busy.insert(window.pid)
                 continue
             }
-            parkedUntilHidden[window] = origin
+            temporarilyParked[window] = origin
             backend.setPosition(window, parkCorner)
         }
     }
@@ -948,8 +950,8 @@ final class WindowManager {
     }
 
     private func restoreParkedWindows(where selected: (AXWindow) -> Bool) {
-        for (window, origin) in parkedUntilHidden where selected(window) {
-            parkedUntilHidden[window] = nil
+        for (window, origin) in temporarilyParked where selected(window) {
+            temporarilyParked[window] = nil
             backend.setPosition(window, origin)
         }
     }
@@ -993,6 +995,65 @@ final class WindowManager {
         guard awaitingArrival, let focused = current.focusedWindow?.window,
               let front = frames.first(where: { $0.0 == focused })?.1.insetBy(dx: 1, dy: 1) else { return [] }
         return Set(frames.filter { $0.0.pid != focused.pid && $0.1.intersects(front) }.map(\.0.pid))
+    }
+
+    /// Unhidden apps whose windows may not be on screen yet.
+    private var appearing: Set<pid_t> = []
+    private var appearanceCount = 0
+    /// Apps whose windows weren't on screen when `raiseOnceShown` stopped. The
+    /// sweep raises again when they are.
+    private var lateToShow: Set<pid_t> = []
+
+    /// macOS shows the app's windows later, in front of every app but the
+    /// active one. A raise before that doesn't keep the others in front.
+    private func unhide(pid: pid_t) {
+        backend.unhideApp(pid: pid)
+        hiddenApps.remove(pid)
+        appearing.insert(pid)
+        raiseOnceShown()
+    }
+
+    private func raiseOnceShown(attempt: Int = 0) {
+        appearanceCount += 1
+        let appearance = appearanceCount
+        scheduleAfter(0.01) { [weak self] in
+            guard let self, self.appearanceCount == appearance else { return }
+            // A window on another macOS Space never shows, so stop after 0.3 s.
+            let missing = self.appearing.filter { !self.hasShown($0) }
+            if attempt < 30, !missing.isEmpty {
+                self.raiseOnceShown(attempt: attempt + 1)
+                return
+            }
+            self.lateToShow.formUnion(missing)
+            self.appearing.removeAll()
+            self.raise(self.computeLayout())
+            self.restoreParkedWindows(where: self.isShown)
+        }
+    }
+
+    /// Whether each of the app's windows on a visible workspace is on screen.
+    private func hasShown(_ pid: pid_t) -> Bool {
+        !visibleWindows.contains { node in
+            guard node.window.pid == pid, !node.minimized, let id = node.windowID else { return false }
+            return backend.isOSWindowOnScreen(id: id) == false
+        }
+    }
+
+    /// The tiled windows that overlap one that `raise` puts in front of them,
+    /// such as those in inactive tabs. It leaves out a window that only the
+    /// focused one covers, since macOS keeps the active app in front.
+    private func windowsBehind(_ layout: LayoutResult) -> [AXWindow: CGRect] {
+        let focused = current.focusedWindow?.window
+        var rank: [AXWindow: Int] = [:]
+        for (i, window) in layout.raised.enumerated() { rank[window] = i }
+        let raised = layout.frames.filter { rank[$0.0] != nil && $0.0 != focused }
+        let behind = layout.frames.filter { window, rect in
+            window != focused && raised.contains { front, frontRect in
+                rank[front, default: -1] > rank[window, default: -1]
+                    && frontRect.insetBy(dx: 1, dy: 1).intersects(rect)
+            }
+        }
+        return Dictionary(behind) { first, _ in first }
     }
 
     /// Apps that don't hide, which shoji took focus back from since the last
@@ -1168,8 +1229,7 @@ final class WindowManager {
             debugLog("focusChanged pid \(pid): dropped; our focus request for"
                      + " pid \(pending.pid) is still outstanding; re-asserting")
             if pending.window != nil, backend.isAppHidden(pid: pending.pid) {
-                backend.unhideApp(pid: pending.pid)
-                hiddenApps.remove(pending.pid)
+                unhide(pid: pending.pid)
             }
             reassert(pending)
             scheduleRelayout()
@@ -1194,8 +1254,7 @@ final class WindowManager {
            backend.isAppHidden(pid: here.window.pid) {
             debugLog("focusChanged pid \(pid): promotion after a stale hide buried"
                      + " \(describe(here)); unhiding and re-focusing instead of following")
-            backend.unhideApp(pid: here.window.pid)
-            hiddenApps.remove(here.window.pid)
+            unhide(pid: here.window.pid)
             focus(node: here)
             return
         }
@@ -1229,6 +1288,7 @@ final class WindowManager {
         debugLog("focusChanged pid \(pid): \(event); sending the request again, keeping the focus record")
         focusRequest?.reasserted = true
         backend.focus(window)
+        raiseAgain()
     }
 
     private func appLaunched(_ app: NSRunningApplication) {
@@ -1351,7 +1411,7 @@ final class WindowManager {
         let visiblePids = Set(visibleWindows.map { $0.window.pid })
         for pid in Set(nodes.keys.map(\.pid)) {
             if visiblePids.contains(pid) {
-                if backend.isAppHidden(pid: pid) { backend.unhideApp(pid: pid) }
+                if backend.isAppHidden(pid: pid) { unhide(pid: pid) }
                 hiddenApps.remove(pid)
             } else if backend.isAppHidden(pid: pid) {
                 hiddenApps.insert(pid)
@@ -1471,9 +1531,15 @@ final class WindowManager {
         for pid in Set(windowsOnScreen.map(\.pid))
         where !hiddenApps.contains(pid) && backend.isAppHidden(pid: pid) {
             debugLog("sweep: HEAL; pid \(pid) is hidden but has windows on the visible workspace; unhiding")
-            backend.unhideApp(pid: pid)
+            unhide(pid: pid)
             scheduleRelayout()
             repaired("buried app unhidden")
+        }
+        let shownLate = lateToShow.filter(hasShown)
+        if !shownLate.isEmpty {
+            lateToShow.subtract(shownLate)
+            raiseAgain()
+            repaired("windows raised over a late one")
         }
 
         saveSessionIfChanged()
@@ -1671,7 +1737,7 @@ final class WindowManager {
             else { return }
             if self.backend.isAppHidden(pid: pid) {
                 debugLog("verifyUnhidden: pid \(pid) lost the hide/unhide race; re-unhiding (attempt \(attempt + 1))")
-                self.backend.unhideApp(pid: pid)
+                self.unhide(pid: pid)
                 self.scheduleRelayout()
             }
             if attempt < 2 { self.verifyUnhidden(pid: pid, attempt: attempt + 1) }
@@ -1681,7 +1747,8 @@ final class WindowManager {
     // MARK: - Layout
 
     private var snapbackScheduled = false
-    private var lastRaised: Set<AXWindow> = []
+    /// In order, since a later raise puts a window in front.
+    private var lastRaised: [AXWindow] = []
 
     private func scheduleSnapbackAfterDrag() {
         guard !snapbackScheduled else { return }
@@ -1723,8 +1790,14 @@ final class WindowManager {
     private func applyLayout() {
         refusedHide.subtract(visibleWindows.map { $0.window.pid })
 
+        let result = Profiler.op("layout") { computeLayout() }
+        let behind = windowsBehind(result)
+
         // Before the unhide below, so a window is in position when it shows.
-        restoreParkedWindows(where: isShown)
+        restoreParkedWindows { window in
+            let waits = appearing.contains(window.pid) && behind[window]?.origin == temporarilyParked[window]
+            return isShown(window) && !waits
+        }
 
         // The layout only frames a floating window in fullscreen, so restore
         // floating ones to `stashedFrame`.
@@ -1744,8 +1817,6 @@ final class WindowManager {
                 assignedFrames[node.window] = nil
             }
         }
-
-        let result = Profiler.op("layout") { computeLayout() }
 
         // A minimized window doesn't get a frame, so the loop below wouldn't
         // remove it from `hiddenWindows`.
@@ -1779,34 +1850,44 @@ final class WindowManager {
         for pid in hiddenApps.intersection(windowsOnScreen.map(\.pid))
             .subtracting(behindArrival(result.frames)) {
             parkWindowsOffScreen(of: pid)
-            backend.unhideApp(pid: pid)
-            hiddenApps.remove(pid)
+            for (window, rect) in behind where window.pid == pid && temporarilyParked[window] == nil {
+                temporarilyParked[window] = rect.origin
+                backend.setPosition(window, parkCorner)
+            }
+            unhide(pid: pid)
             verifyUnhidden(pid: pid)
             zOrderDisturbed = true
         }
 
         // Some apps focus a window when it's raised, and the focus event
         // schedules a relayout.
-        let raisedSet = Set(result.raised)
-        if zOrderDisturbed || raisedSet != lastRaised {
-            for window in result.raised {
-                backend.raise(window)
-            }
-            // The focused output's window goes last; a raise makes a window
-            // its app's key window.
-            for output in outputs where output !== focusedOutput {
-                if let focus = output.visible.focusedWindow, !focus.minimized {
-                    backend.raise(focus.window)
-                }
-            }
-            if let focus = current.focusedWindow, !focus.minimized {
-                backend.raise(focus.window)
-            }
-            lastRaised = raisedSet
-        }
+        if zOrderDisturbed || result.raised != lastRaised { raise(result) }
         if barsEnabled {
             Profiler.op("bars") { titleBars.update(bars: result.bars, config: config) }
         }
+    }
+
+    /// Call it when a window may have come to the front without shoji.
+    private func raiseAgain() {
+        lastRaised.removeAll()
+        scheduleRelayout()
+    }
+
+    private func raise(_ layout: LayoutResult) {
+        for window in layout.raised {
+            backend.raise(window)
+        }
+        // The focused output's window goes last; a raise makes a window
+        // its app's key window.
+        for output in outputs where output !== focusedOutput {
+            if let focus = output.visible.focusedWindow, !focus.minimized {
+                backend.raise(focus.window)
+            }
+        }
+        if let focus = current.focusedWindow, !focus.minimized {
+            backend.raise(focus.window)
+        }
+        lastRaised = layout.raised
     }
 
     private func refreshBars() {
@@ -1818,8 +1899,8 @@ final class WindowManager {
     /// Keeps an existing `stashedFrame`; the window may be parked, and then
     /// its frame is the corner.
     private func park(_ window: AXWindow) {
-        // For a window in `parkedUntilHidden`, stash its earlier position.
-        let held = parkedUntilHidden.removeValue(forKey: window)
+        // For a window in `temporarilyParked`, stash its earlier position.
+        let held = temporarilyParked.removeValue(forKey: window)
         if let node = nodes[window], node.parent == nil, node.stashedFrame == nil {
             var frame = backend.frame(of: window)
             if let held { frame?.origin = held }
@@ -2782,8 +2863,8 @@ final class WindowManager {
         for window in visible {
             check(!hiddenWindows.contains(window),
                   "\(label(window)) is on the visible workspace but marked hidden")
-            check(parkedUntilHidden[window] == nil,
-                  "\(label(window)) is on the visible workspace but in the corner")
+            check(temporarilyParked[window] == nil || appearing.contains(window.pid),
+                  "\(label(window)) is on the visible workspace but at parkCorner")
         }
         for (window, motion) in motions {
             check(nodes[window]?.parent != nil && visible.contains(window) && !hiddenWindows.contains(window),
@@ -2791,10 +2872,10 @@ final class WindowManager {
             check(assignedFrames[window] == motion.to,
                   "\(label(window)) is in motion toward a frame shoji did not assign")
         }
-        for window in parkedUntilHidden.keys {
-            check(nodes[window] != nil, "parkedUntilHidden holds an unmanaged window")
-            check(heldHides[window.pid] != nil || pendingHides.contains(window.pid),
-                  "\(label(window)) is in the corner, but shoji does not wait for the hide of its app")
+        for window in temporarilyParked.keys {
+            check(nodes[window] != nil, "temporarilyParked holds an unmanaged window")
+            check(heldHides[window.pid] != nil || pendingHides.contains(window.pid) || appearing.contains(window.pid),
+                  "\(label(window)) is at parkCorner, but its app is not being hidden or unhidden")
         }
         for window in nodes.keys where !visible.contains(window) {
             check(hiddenWindows.contains(window),
@@ -2844,9 +2925,9 @@ final class WindowManager {
         var lines = describeWorkspaces()
         lines.append("  hiddenApps=\(hiddenApps.sorted()) pendingHides=\(pendingHides.sorted())"
                      + " refusedHide=\(refusedHide.sorted()) hideResistant=\(hideResistant.sorted())"
-                     + " heldHides=\(heldHides.keys.sorted()) parkedUntilHidden=\(parkedUntilHidden.count)"
+                     + " heldHides=\(heldHides.keys.sorted()) temporarilyParked=\(temporarilyParked.count)"
                      + " expectedFallout=\(expectedFallout.sorted()) standIn=\(standIn.map(String.init) ?? "-")"
-                     + " awaitingArrival=\(awaitingArrival)"
+                     + " awaitingArrival=\(awaitingArrival) appearing=\(appearing.sorted())"
                      + " appSwitch=\(appSwitch.map { "from \($0.from.map(String.init) ?? "-")" } ?? "-")")
         lines.append("  hiddenWindows=\(hiddenWindows.compactMap { nodes[$0]?.displayTitle }.sorted())")
         return lines.joined(separator: "\n")
@@ -2901,6 +2982,7 @@ final class WindowManager {
         for (window, motion) in motions { step(window, motion, at: 1) }
         updateFrameClock()
         saveSessionIfChanged()
+        restoreParkedWindows(where: isShown)
         for pid in hiddenApps { backend.unhideApp(pid: pid) }
         let screen = focusedOutput.frame
         var offset: CGFloat = 0

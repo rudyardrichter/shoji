@@ -359,4 +359,5 @@ final class TimedBackend: WindowBackend {
     func focusedWindow(pid: pid_t) -> AXWindow? { Profiler.op("ax.focusedWindow", pid: pid) { inner.focusedWindow(pid: pid) } }
     func windowID(of w: AXWindow) -> UInt32? { Profiler.op("ax.windowID", pid: w.pid) { inner.windowID(of: w) } }
     func isOSWindowAlive(id: UInt32) -> Bool { Profiler.op("cg.isWindowAlive") { inner.isOSWindowAlive(id: id) } }
+    func isOSWindowOnScreen(id: UInt32) -> Bool? { Profiler.op("cg.isWindowOnScreen") { inner.isOSWindowOnScreen(id: id) } }
 }

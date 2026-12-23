@@ -51,6 +51,9 @@ protocol WindowBackend: AnyObject {
     /// can't be read. AppKit keeps a closed native tab's window there
     /// (offscreen), so true doesn't mean the window is open.
     func isOSWindowAlive(id: UInt32) -> Bool
+    /// Whether the window server shows the window. An app can read as unhidden
+    /// before it does. nil if there's no such window or that can't be read.
+    func isOSWindowOnScreen(id: UInt32) -> Bool?
 }
 
 // MARK: - Live backend
@@ -123,14 +126,18 @@ final class AXBackend: WindowBackend {
     func focusedWindow(pid: pid_t) -> AXWindow? { focusedWindowOfApp(pid: pid) }
     func windowID(of window: AXWindow) -> UInt32? { Quarantine.windowID(of: window.element) }
     func isOSWindowAlive(id: UInt32) -> Bool {
+        description(ofWindow: id).map { !$0.isEmpty } ?? true
+    }
+    func isOSWindowOnScreen(id: UInt32) -> Bool? {
+        // The key is only present for a window on screen.
+        description(ofWindow: id)?.first.map { $0[kCGWindowIsOnscreen as String] as? Bool ?? false }
+    }
+    /// Empty if there's no such window, and nil if that can't be read.
+    private func description(ofWindow id: UInt32) -> [[String: Any]]? {
         // CGWindowListCreateDescriptionFromArray requires raw CGWindowID values
         // (nil callbacks); for an array of CFNumbers it returns an empty list.
         var value: UnsafeRawPointer? = UnsafeRawPointer(bitPattern: UInt(id))
-        guard value != nil,
-              let array = CFArrayCreate(kCFAllocatorDefault, &value, 1, nil),
-              let list = CGWindowListCreateDescriptionFromArray(array) as? [[String: Any]] else {
-            return true
-        }
-        return !list.isEmpty
+        guard value != nil, let array = CFArrayCreate(kCFAllocatorDefault, &value, 1, nil) else { return nil }
+        return CGWindowListCreateDescriptionFromArray(array) as? [[String: Any]]
     }
 }

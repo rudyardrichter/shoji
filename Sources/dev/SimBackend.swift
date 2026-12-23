@@ -35,6 +35,15 @@ final class SimBackend: WindowBackend {
     /// Creation order, since `kAXWindowsAttribute` lists windows in a stable
     /// order.
     private var order: [AXWindow] = []
+    /// Every window, from front to back. A hidden app's windows keep their order.
+    private(set) var stack: [AXWindow] = []
+    /// Apps that are no longer hidden, but whose windows macOS doesn't show yet.
+    private var showing: Set<pid_t> = []
+    /// Apps whose windows don't show after an unhide until the test takes them
+    /// out of this set.
+    var slowToShow: Set<pid_t> = []
+    /// Called when an unhidden app's windows have shown.
+    var onShow: (() -> Void)?
     private var focusedByPid: [pid_t: AXWindow] = [:]
     private var pending: [AXEvent] = []
     private var nextPid: pid_t = 20_000
@@ -45,6 +54,7 @@ final class SimBackend: WindowBackend {
     /// applies them.
     private enum Request {
         case hide(pid_t, deferred: Bool)
+        case show(pid_t)
         case activate(pid_t)
         case rekey(AXWindow)
         case frontmost(pid_t)
@@ -52,7 +62,13 @@ final class SimBackend: WindowBackend {
     private var requests: [Request] = []
 
     var hasUndeferredRequests: Bool {
-        requests.contains { if case .hide(_, true) = $0 { return false } else { return true } }
+        requests.contains {
+            switch $0 {
+            case .hide(_, true): return false
+            case .show(let pid): return !slowToShow.contains(pid)
+            default: return true
+            }
+        }
     }
 
     /// When set, a hide only takes effect at
@@ -70,8 +86,13 @@ final class SimBackend: WindowBackend {
             case .hide(let pid, _):
                 setHidden(true, pid: pid)
                 promoteAfterHiding(pid)
+            case .show(let pid) where slowToShow.contains(pid):
+                requests.append(request)
+            case .show(let pid):
+                show(pid)
             case .activate(let pid):
                 activePid = pid
+                if let window = focusedByPid[pid] { bringToFront([window]) }
                 pending.append(.appActivated(pid))
             case .frontmost(let pid):
                 activePid = pid
@@ -85,6 +106,35 @@ final class SimBackend: WindowBackend {
 
     private func setHidden(_ hidden: Bool, pid: pid_t) {
         for window in order where window.pid == pid { windows[window]?.hidden = hidden }
+        if hidden { showing.remove(pid) }
+    }
+
+    /// `isAppHidden` changes at once, and the windows show later.
+    private func unhide(_ pid: pid_t) {
+        guard windows.contains(where: { $0.key.pid == pid && $0.value.hidden }) else { return }
+        setHidden(false, pid: pid)
+        showing.insert(pid)
+        requests.append(.show(pid))
+    }
+
+    /// macOS puts an unhidden app's windows in front of every app but the
+    /// active one.
+    private func show(_ pid: pid_t) {
+        guard showing.remove(pid) != nil else { return }
+        let shown = stack.filter { $0.pid == pid }
+        stack.removeAll { $0.pid == pid }
+        let behindActive = stack.lastIndex { $0.pid == activePid && isOnScreen($0) }.map { $0 + 1 } ?? 0
+        stack.insert(contentsOf: shown, at: behindActive)
+        onShow?()
+    }
+
+    private func bringToFront(_ front: [AXWindow]) {
+        stack.removeAll(where: front.contains)
+        stack.insert(contentsOf: front, at: 0)
+    }
+
+    private func isOnScreen(_ window: AXWindow) -> Bool {
+        windows[window].map { !$0.hidden && !$0.minimized && !showing.contains(window.pid) } ?? false
     }
 
     private func dropActivationRequests() {
@@ -96,8 +146,10 @@ final class SimBackend: WindowBackend {
     func userActivates(_ window: AXWindow) {
         guard windows[window] != nil else { return }
         setHidden(false, pid: window.pid)
+        showing.remove(window.pid)
         focusedByPid[window.pid] = window
         activePid = window.pid
+        bringToFront([window])
         dropActivationRequests()
         pending.append(.appActivated(window.pid))
     }
@@ -176,6 +228,7 @@ final class SimBackend: WindowBackend {
                                     declinesFocus: declinesFocus, popup: popup,
                                     id: nextWindowID)
         order.append(window)
+        stack.insert(window, at: 0)
         if focusedByPid[pid] == nil || popup { focusedByPid[pid] = window }
         return window
     }
@@ -196,6 +249,7 @@ final class SimBackend: WindowBackend {
     func vanish(_ window: AXWindow) {
         windows[window] = nil
         order.removeAll { $0 == window }
+        stack.removeAll { $0 == window }
     }
 
     /// An invalid window has no AX element but keeps its OS window, like a
@@ -214,6 +268,7 @@ final class SimBackend: WindowBackend {
                                    pid: window.pid)
         windows[replacement] = sim
         if let i = order.firstIndex(of: window) { order[i] = replacement }
+        if let i = stack.firstIndex(of: window) { stack[i] = replacement }
         focusedByPid[window.pid] = replacement
         pending.append(.windowDestroyed(window.element, window.pid))
         pending.append(.windowCreated(replacement))
@@ -301,7 +356,15 @@ final class SimBackend: WindowBackend {
 
     func raise(_ window: AXWindow) {
         raiseCalls += 1
-        guard let sim = windows[window], sim.raiseFocuses else { return }
+        guard let sim = windows[window] else { return }
+        if isOnScreen(window) {
+            bringToFront([window])
+        } else if let first = stack.firstIndex(where: { $0.pid == window.pid }) {
+            // Only its place among its own app's windows changes.
+            stack.removeAll { $0 == window }
+            stack.insert(window, at: first)
+        }
+        guard sim.raiseFocuses else { return }
         requests.append(.rekey(window))
     }
 
@@ -309,7 +372,7 @@ final class SimBackend: WindowBackend {
         guard let target = windows[window] else { return }
         focusCalls += 1
         // macOS unhides all of an app's windows when it activates the app.
-        setHidden(false, pid: window.pid)
+        unhide(window.pid)
         if !target.declinesFocus { focusedByPid[window.pid] = window }
         if !ignoresActivation.contains(window.pid) { requests.append(.activate(window.pid)) }
     }
@@ -318,6 +381,7 @@ final class SimBackend: WindowBackend {
         guard windows[window] != nil else { return }
         windows[window] = nil
         order.removeAll { $0 == window }
+        stack.removeAll { $0 == window }
         pending.append(.windowDestroyed(window.element, window.pid))
     }
 
@@ -346,7 +410,7 @@ final class SimBackend: WindowBackend {
     func activateFallback() -> pid_t? {
         activateFallbackCalls += 1
         let pid = finderPid ?? -1
-        setHidden(false, pid: pid)
+        unhide(pid)
         requests.append(.activate(pid))
         return pid
     }
@@ -390,7 +454,7 @@ final class SimBackend: WindowBackend {
 
     func unhideApp(pid: pid_t) {
         unhides.append((pid, activePid))
-        setHidden(false, pid: pid)
+        unhide(pid)
     }
 
     /// Like kAXWindowsAttribute, doesn't list destroyed or invalid elements.
@@ -409,5 +473,9 @@ final class SimBackend: WindowBackend {
 
     func isOSWindowAlive(id: UInt32) -> Bool {
         windows.values.contains { $0.id == id }
+    }
+
+    func isOSWindowOnScreen(id: UInt32) -> Bool? {
+        stack.first { windows[$0]?.id == id }.map(isOnScreen)
     }
 }

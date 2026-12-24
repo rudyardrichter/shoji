@@ -172,14 +172,21 @@ enum AXEvent {
     case minimizeChanged(AXWindow)
 }
 
-final class AppObserver {
+protocol WindowObserver: AnyObject {
+    /// Whether the app accepted the registration for window-created and
+    /// focus-changed notifications.
+    var observesApp: Bool { get }
+    /// Returns false if the app didn't answer. Its events for the window can
+    /// then be missing until a later call returns true.
+    func watch(window: AXWindow) -> Bool
+    func unwatch(window: AXWindow)
+}
+
+final class AppObserver: WindowObserver {
     let pid: pid_t
     private let observer: AXObserver
     private let appElement: AXUIElement
     private let handler: (AXEvent) -> Void
-    /// False if the app rejected the registration for window-created or
-    /// focus-changed notifications. An app that is still launching returns
-    /// kAXErrorCannotComplete, and shoji then gets neither event from it.
     private(set) var observesApp = false
 
     private static let windowNotifications: [String] = [
@@ -204,20 +211,31 @@ final class AppObserver {
         }
         guard AXObserverCreate(pid, callback, &obs) == .success, let obs else { return nil }
         observer = obs
-
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
-        observesApp = [kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification].allSatisfy {
-            let result = AXObserverAddNotification(obs, appElement, $0 as CFString, refcon)
-            return result == .success || result == .notificationAlreadyRegistered
-        }
-        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
     }
 
-    func watch(window: AXWindow) {
+    /// Registers for the app's notifications and sets `observesApp`. Returns
+    /// false if the app didn't answer, as when it's still launching; call it
+    /// again then. It blocks until the app answers or the AX timeout.
+    func register() -> Bool {
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let results = [kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification].map {
+            AXObserverAddNotification(observer, appElement, $0 as CFString, refcon)
+        }
+        observesApp = results.allSatisfy { $0 == .success || $0 == .notificationAlreadyRegistered }
+        return !results.contains(.cannotComplete)
+    }
+
+    /// Starts calling `handler`, on the main thread.
+    func listen() {
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+    }
+
+    func watch(window: AXWindow) -> Bool {
         AXUIElementSetMessagingTimeout(window.element, 1.0)
         let refcon = Unmanaged.passUnretained(self).toOpaque()
-        for name in AppObserver.windowNotifications {
-            AXObserverAddNotification(observer, window.element, name as CFString, refcon)
+        // It stops at the first timeout, so a busy app only blocks once.
+        return AppObserver.windowNotifications.allSatisfy {
+            AXObserverAddNotification(observer, window.element, $0 as CFString, refcon) != .cannotComplete
         }
     }
 

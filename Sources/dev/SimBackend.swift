@@ -14,6 +14,8 @@ final class SimBackend: WindowBackend {
         var minimized = false
         var hidden = false
         var valid = true
+        /// A closed window that the window server still lists.
+        var orderedOut = false
         var standard = true
         var resizable = true
         var heightGrid: CGFloat?
@@ -58,6 +60,8 @@ final class SimBackend: WindowBackend {
         case activate(pid_t)
         case rekey(AXWindow)
         case frontmost(pid_t)
+        case orderOut(AXWindow, released: Bool)
+        case register(pid_t, (WindowObserver?) -> Void)
     }
     private var requests: [Request] = []
 
@@ -66,6 +70,7 @@ final class SimBackend: WindowBackend {
             switch $0 {
             case .hide(_, true): return false
             case .show(let pid): return !slowToShow.contains(pid)
+            case .register(let pid, _): return !unresponsivePids.contains(pid)
             default: return true
             }
         }
@@ -96,6 +101,12 @@ final class SimBackend: WindowBackend {
                 pending.append(.appActivated(pid))
             case .frontmost(let pid):
                 activePid = pid
+            case .orderOut(let window, let released):
+                if released { vanish(window) } else { windows[window]?.orderedOut = true }
+            case .register(let pid, _) where unresponsivePids.contains(pid):
+                requests.append(request)
+            case .register(_, let ready):
+                ready(Observer(sim: self))
             case .rekey(let window):
                 guard windows[window] != nil else { continue }
                 focusedByPid[window.pid] = window
@@ -134,7 +145,7 @@ final class SimBackend: WindowBackend {
     }
 
     private func isOnScreen(_ window: AXWindow) -> Bool {
-        windows[window].map { !$0.hidden && !$0.minimized && !showing.contains(window.pid) } ?? false
+        windows[window].map { !$0.hidden && !$0.minimized && !$0.orderedOut && !showing.contains(window.pid) } ?? false
     }
 
     private func dropActivationRequests() {
@@ -259,6 +270,16 @@ final class SimBackend: WindowBackend {
         windows[window]?.valid = valid
     }
 
+    /// The app closes the window. macOS destroys its AX element first and takes
+    /// it off the screen later. If it isn't released, like a native tab, the
+    /// window server lists it from then on.
+    func closeSlowly(_ window: AXWindow, released: Bool = true) {
+        guard windows[window] != nil else { return }
+        windows[window]?.valid = false
+        pending.append(.windowDestroyed(window.element, window.pid))
+        requests.append(.orderOut(window, released: released))
+    }
+
     /// The app replaces the window's AX element with a new one (Chromium
     /// does). Returns the new window.
     func churnElement(_ window: AXWindow) -> AXWindow {
@@ -380,8 +401,15 @@ final class SimBackend: WindowBackend {
         if !ignoresActivation.contains(window.pid) { requests.append(.activate(window.pid)) }
     }
 
+    /// Whether `close` works like `closeSlowly`.
+    var closesSlowly = false
+
     func close(_ window: AXWindow) {
         guard windows[window] != nil else { return }
+        if closesSlowly {
+            closeSlowly(window)
+            return
+        }
         windows[window] = nil
         order.removeAll { $0 == window }
         stack.removeAll { $0 == window }
@@ -476,6 +504,25 @@ final class SimBackend: WindowBackend {
 
     func isOSWindowAlive(id: UInt32) -> Bool {
         windows.values.contains { $0.id == id }
+    }
+
+    /// The simulator sends every event, whether the window is watched or not.
+    private(set) var watched: Set<AXWindow> = []
+
+    private final class Observer: WindowObserver {
+        unowned let sim: SimBackend
+        let observesApp = true
+        init(sim: SimBackend) { self.sim = sim }
+        func watch(window: AXWindow) -> Bool {
+            guard !sim.unresponsivePids.contains(window.pid) else { return false }
+            sim.watched.insert(window)
+            return true
+        }
+        func unwatch(window: AXWindow) { sim.watched.remove(window) }
+    }
+
+    func observe(pid: pid_t, handler: @escaping (AXEvent) -> Void, ready: @escaping (WindowObserver?) -> Void) {
+        requests.append(.register(pid, ready))
     }
 
     func isOSWindowOnScreen(id: UInt32) -> Bool? {

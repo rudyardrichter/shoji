@@ -1371,6 +1371,67 @@ private func testSweepEviction() {
         expect(allLeaves(of: wm2.currentWorkspace.root).count == 1,
                "tab: the sweep evicts a closed tab even with the event lost")
     }
+
+    /// Delivers the events and runs the delayed work until shoji removes a
+    /// window. Returns the total delay in seconds, or nil if no window was removed.
+    func secondsToRemove(_ sim: SimBackend, _ wm: WindowManager) -> Double? {
+        let count = wm.windowCountForTests
+        var waited = 0.0
+        var work: [(at: Double, run: () -> Void)] = []
+        wm.scheduleAfter = { delay, block in work.append((waited + delay, block)) }
+        for event in sim.takePendingEvents() { wm.handleAX(event) }
+        while wm.windowCountForTests == count {
+            guard let next = work.indices.min(by: { work[$0].at < work[$1].at }) else { return nil }
+            let (at, run) = work.remove(at: next)
+            waited = at
+            if waited >= 0.02 { sim.settleRequests() }
+            run()
+        }
+        return waited
+    }
+
+    for released in [true, false] {
+        let (sim, wm, pump) = makeSim()
+        let a = sim.addWindow(title: "a", appName: "A", frame: CGRect(x: 0, y: 40, width: 600, height: 500))
+        let b = sim.addWindow(title: "b", appName: "B", frame: CGRect(x: 600, y: 40, width: 600, height: 500))
+        wm.manage(window: a, focusIt: true)
+        wm.manage(window: b, focusIt: true); _ = pump()
+        sim.closeSlowly(b, released: released)
+        let waited = secondsToRemove(sim, wm)
+        expect(waited.map { $0 < 0.04 } ?? false,
+               "close: the window leaves the tree once it's off the screen, got \(waited.map { "\($0) s" } ?? "never")")
+    }
+
+    // A hidden app's windows are off screen, so that doesn't mean they closed.
+    do {
+        let (sim, wm, pump) = makeSim()
+        let a = sim.addWindow(title: "a", appName: "A", frame: CGRect(x: 0, y: 40, width: 600, height: 500))
+        wm.manage(window: a, focusIt: true); _ = pump()
+        wm.handle(.workspace(.named("2"))); _ = pump()
+        sim.closeSlowly(a, released: false)
+        let waited = secondsToRemove(sim, wm)
+        expect(waited.map { $0 > 0.4 } ?? false,
+               "close: a window of a hidden app gets time for a new element, got \(waited.map { "\($0) s" } ?? "never")")
+    }
+
+    // The window leaves the screen before the app takes it off its list.
+    do {
+        let (sim, wm, pump) = makeSim()
+        let a = sim.addWindow(title: "a", appName: "A", frame: CGRect(x: 0, y: 40, width: 600, height: 500))
+        wm.manage(window: a, focusIt: true); _ = pump()
+        sim.closeSlowly(a, released: false)
+        sim.setValid(true, for: a)
+        var checks = 0
+        let schedule = wm.scheduleAfter
+        wm.scheduleAfter = { delay, block in
+            checks += 1
+            if delay == 0.5 { sim.setValid(false, for: a) }
+            schedule(delay, block)
+        }
+        wm.handleAX(sim.takePendingEvents()[0])
+        _ = pump()
+        expect(wm.windowCountForTests == 0, "close: checked again if the app still lists the window, \(checks) checks")
+    }
 }
 
 private func testWorkspaceFocus() {
@@ -3232,6 +3293,66 @@ private func testBackgroundApps() {
                "slow launch: the retry that adopts the frontmost app's window focuses it")
     }
 
+    // macOS activates an app before the app answers AX calls. A read would
+    // block the main thread until it does.
+    do {
+        let (sim, wm, pump) = makeSim { $0.defaultLayout = .tabbed }
+        let terminal = sim.addWindow(title: "terminal", appName: "Ghostty",
+                                     frame: CGRect(x: 0, y: 40, width: 800, height: 600))
+        wm.manage(window: terminal, focusIt: true); _ = pump()
+        let editor = sim.addWindow(title: "editor", appName: "Editor",
+                                   frame: CGRect(x: 100, y: 80, width: 800, height: 600))
+        wm.managedAppPids = { [editor.pid] }
+        sim.unresponsivePids = [editor.pid]
+        sim.resetCounters()
+        var delays = 0
+        wm.scheduleAfter = { _, _ in delays += 1 }
+        sim.userActivates(editor); _ = pump()
+        wm.handleAX(.appActivated(editor.pid)); _ = pump()
+        expect(sim.focusedWindowCalls == 0, "launch: no read before the app answers, got \(sim.focusedWindowCalls)")
+        sim.unresponsivePids = []
+        _ = pump()
+        expect(wm.currentWorkspace.focusedWindow?.window == editor && wm.windowCountForTests == 2,
+               "launch: the window is tiled and focused when the app answers")
+        expect(delays == 0, "launch: without a timer, got \(delays)")
+    }
+
+    // The user leaves an app that is still launching, and opens the switcher.
+    do {
+        let (sim, wm, pump) = makeSim()
+        let terminal = sim.addWindow(title: "terminal", appName: "Ghostty",
+                                     frame: CGRect(x: 0, y: 40, width: 800, height: 600))
+        wm.manage(window: terminal, focusIt: true); _ = pump()
+        let editor = sim.addWindow(title: "editor", appName: "Editor",
+                                   frame: CGRect(x: 100, y: 80, width: 800, height: 600))
+        wm.managedAppPids = { [editor.pid] }
+        sim.unresponsivePids = [editor.pid]
+        sim.userActivates(editor); _ = pump()
+        sim.userActivates(terminal); _ = pump()
+        wm.appSwitcher(.opened)
+        sim.unresponsivePids = []
+        _ = pump()
+        expect(wm.windowCountForTests == 2 && wm.currentWorkspace.focusedWindow?.window == terminal,
+               "launch: an app that the user left doesn't take the focus when it answers")
+        expect(wm.hasPendingAppSwitchForTests, "launch: and doesn't complete the user's cmd-tab")
+    }
+
+    // The app is busy when shoji registers for its new window's events.
+    do {
+        let (sim, wm, pump) = makeSim()
+        let a = sim.addWindow(title: "a", appName: "A", frame: CGRect(x: 0, y: 40, width: 600, height: 500))
+        wm.managedAppPids = { [a.pid] }
+        wm.sweep(); _ = pump()
+        let b = sim.addWindow(title: "b", appName: "A", frame: CGRect(x: 0, y: 40, width: 600, height: 500),
+                              ownPid: a.pid)
+        sim.unresponsivePids = [a.pid]
+        wm.handleAX(.windowCreated(b)); _ = pump()
+        expect(sim.watched == [a], "busy app: staged; the registration for b timed out")
+        sim.unresponsivePids = []
+        wm.sweep(); _ = pump()
+        expect(sim.watched == [a, b], "busy app: the sweep registers for the window's events again")
+    }
+
     // The frontmost app has a window on this workspace, but its focused one is
     // parked on another. The sweep must not switch to that workspace.
     do {
@@ -5017,6 +5138,7 @@ private func testRandomWalks() {
             }
             let (wm, pump) = boot()
             sim.asyncHides = seed % 2 == 0
+            sim.closesSlowly = seed % 3 == 1
             var clock = Date()
             wm.now = { clock }
 

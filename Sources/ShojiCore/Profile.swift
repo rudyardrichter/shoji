@@ -331,6 +331,7 @@ final class TimedBackend: WindowBackend {
     func size(of w: AXWindow) -> CGSize? { Profiler.op("ax.size", pid: w.pid) { inner.size(of: w) } }
     func setFrame(_ w: AXWindow, _ rect: CGRect) { Profiler.op("ax.setFrame", pid: w.pid) { inner.setFrame(w, rect) } }
     func setPosition(_ w: AXWindow, _ p: CGPoint) { Profiler.op("ax.setPosition", pid: w.pid) { inner.setPosition(w, p) } }
+    func write(_ writes: [FrameWrite]) { Profiler.op("ax.write") { inner.write(writes) } }
     func raise(_ w: AXWindow) { Profiler.op("ax.raise", pid: w.pid) { inner.raise(w) } }
     func focus(_ w: AXWindow) {
         Profiler.asyncBegin("focus → frontmost", pid: w.pid)
@@ -360,4 +361,7 @@ final class TimedBackend: WindowBackend {
     func windowID(of w: AXWindow) -> UInt32? { Profiler.op("ax.windowID", pid: w.pid) { inner.windowID(of: w) } }
     func isOSWindowAlive(id: UInt32) -> Bool { Profiler.op("cg.isWindowAlive") { inner.isOSWindowAlive(id: id) } }
     func isOSWindowOnScreen(id: UInt32) -> Bool? { Profiler.op("cg.isWindowOnScreen") { inner.isOSWindowOnScreen(id: id) } }
+    func observe(pid: pid_t, handler: @escaping (AXEvent) -> Void, ready: @escaping (WindowObserver?) -> Void) {
+        inner.observe(pid: pid, handler: handler, ready: ready)
+    }
 }

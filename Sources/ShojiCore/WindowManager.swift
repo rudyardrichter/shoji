@@ -53,10 +53,11 @@ final class WindowManager {
     /// `hideResistant` by app name, saved across runs.
     private lazy var resistantNames: Set<String> = loadResistantNames()
 
-    private var observers: [pid_t: AppObserver] = [:]
+    private var observers: [pid_t: WindowObserver] = [:]
     /// Empty until `start`, so tests don't manage the machine's apps.
     var managedAppPids: () -> [pid_t] = { [] }
-    private var lateAdoptionTried: Set<pid_t> = []
+    /// Apps that shoji has tried to observe.
+    private var seenApps: Set<pid_t> = []
     private let hotkeys = HotkeyManager()
     private let titleBars = TitleBarManager()
     private let renamePrompt = RenamePrompt()
@@ -188,46 +189,55 @@ final class WindowManager {
             && app.processIdentifier != ProcessInfo.processInfo.processIdentifier
     }
 
-    /// Apps whose registration for AX notifications is being retried.
-    private var observeRetries: Set<pid_t> = []
-    private let observeAttempts = 10
+    /// Apps that haven't answered the registration for AX notifications yet.
+    private var registering: Set<pid_t> = []
 
-    private func observe(pid: pid_t, attempt: Int = 0) {
-        guard observers[pid] == nil, attempt > 0 || !observeRetries.contains(pid) else { return }
-        guard let observer = AppObserver(pid: pid, handler: { [weak self] event in
-            self?.handleAX(event)
-        }) else {
-            observeRetries.remove(pid)
-            log("could not observe pid \(pid)")
-            return
-        }
-        // An app that is still launching rejects the registration.
-        if !observer.observesApp, attempt + 1 < observeAttempts {
-            if attempt == 0 {
-                log("\(backend.appName(pid: pid) ?? "pid \(pid)") isn't ready for AX notifications; retrying")
+    /// Also adopts the app's windows, once the app answers. If it doesn't,
+    /// `adoptLateApps` calls this again.
+    private func observe(pid: pid_t) {
+        guard observers[pid] == nil, registering.insert(pid).inserted else { return }
+        seenApps.insert(pid)
+        backend.observe(pid: pid, handler: { [weak self] event in self?.handleAX(event) }) { [weak self] observer in
+            guard let self, self.registering.remove(pid) != nil else { return }
+            if let observer {
+                if !observer.observesApp {
+                    log("\(self.backend.appName(pid: pid) ?? "pid \(pid)") doesn't send window or focus"
+                        + " notifications; the sweep finds its new windows")
+                }
+                self.observers[pid] = observer
+                for window in self.windows(of: pid) { self.watch(window) }
+            } else {
+                debugLog("observe: pid \(pid) didn't answer")
             }
-            observeRetries.insert(pid)
-            scheduleAfter(0.5) { [weak self] in
-                guard let self, self.observeRetries.contains(pid) else { return }
-                self.observe(pid: pid, attempt: attempt + 1)
+            let sawEveryWindow = self.adoptWindows(of: pid)
+            // `focusChanged` waited for the app to answer.
+            if self.reportedActive == pid {
+                self.focusChanged(pid: pid, attempt: 1, activated: true)
+            } else {
+                self.followMissedFocus()
             }
-            return
+            guard !sawEveryWindow else { return }
+            self.scheduleAfter(0.5) { [weak self] in
+                self?.adoptWindows(of: pid)
+                self?.followMissedFocus()
+            }
         }
-        observeRetries.remove(pid)
-        if !observer.observesApp {
-            log("\(backend.appName(pid: pid) ?? "pid \(pid)") doesn't send window or focus notifications;"
-                + " the sweep finds its new windows")
-        }
-        observers[pid] = observer
-        guard attempt > 0 else { return }
-        for window in windows(of: pid) { observer.watch(window: window) }
-        adoptWindows(of: pid)
-        followMissedFocus()
+    }
+
+    /// Windows whose app was too busy to register shoji for their events. The
+    /// sweep registers again.
+    private var unwatched: Set<AXWindow> = []
+
+    private func watch(_ window: AXWindow) {
+        guard let observer = observers[window.pid] else { return }
+        if observer.watch(window: window) { unwatched.remove(window) } else { unwatched.insert(window) }
     }
 
     /// Adopt the app's unmanaged windows in the app's order. Each new tile
-    /// goes after the last one adopted here.
-    func adoptWindows(of pid: pid_t) {
+    /// goes after the last one adopted here. Returns false if the app has no
+    /// windows or it left one out; the app may still be creating it.
+    @discardableResult
+    func adoptWindows(of pid: pid_t) -> Bool {
         var previous: WindowNode?
         let windows = backend.windowsOfApp(pid: pid)
         debugLog("adopt: pid \(pid) (\(backend.appName(pid: pid) ?? "?")) lists"
@@ -240,6 +250,8 @@ final class WindowManager {
                 previous = node
             }
         }
+        guard let windows, !windows.isEmpty else { return false }
+        return windows.allSatisfy { nodes[$0] != nil }
     }
 
     // MARK: - Managing windows
@@ -364,7 +376,7 @@ final class WindowManager {
         node.appName = backend.appName(pid: window.pid) ?? ""
         node.minimized = backend.isMinimized(window)
         nodes[window] = node
-        observers[window.pid]?.watch(window: window)
+        watch(window)
         return node
     }
 
@@ -395,9 +407,10 @@ final class WindowManager {
         if hiddenWindows.remove(old) != nil { hiddenWindows.insert(window) }
         if lastTiled.remove(old) != nil { lastTiled.insert(window) }
         observers[old.pid]?.unwatch(window: old)
+        unwatched.remove(old)
         node.rebind(to: window)
         nodes[window] = node
-        observers[window.pid]?.watch(window: window)
+        watch(window)
         node.lastKnownTitle = backend.title(of: window) ?? node.lastKnownTitle
         log("rebound churned AX element for '\(node.displayTitle)' (pid \(window.pid))")
     }
@@ -426,6 +439,7 @@ final class WindowManager {
             nodesByWindowID[id] = nil
         }
         observers[window.pid]?.unwatch(window: window)
+        unwatched.remove(window)
 
         guard let workspace = workspace(of: node) else { return }
         if let id = node.windowID {
@@ -459,6 +473,42 @@ final class WindowManager {
 
         // Focus moved first, so macOS doesn't pick the next frontmost app.
         retireIfOffScreen(pid: window.pid)
+    }
+
+    /// Delays between the checks in `unmanageOnceClosed`, 0.5 s in total.
+    private static let closeCheckDelays =
+        Array(repeating: 0.01, count: 10) + Array(repeating: 0.1, count: 4)
+
+    /// Call it when the window's AX element is destroyed. An app that replaces
+    /// the element of an open window destroys the old one too. A closed window
+    /// can still be on screen then, and the window server can list its ID long
+    /// after that (a native tab).
+    private func unmanageOnceClosed(_ window: AXWindow, wasOnScreen: Bool = false,
+                                    delays: ArraySlice<Double> = closeCheckDelays[...]) {
+        guard let node = nodes[window] else { return }
+        guard let id = node.windowID, backend.isOSWindowAlive(id: id) else {
+            unmanage(window: window)
+            return
+        }
+        func checkAgain(after delay: Double, wasOnScreen: Bool, delays: ArraySlice<Double>) {
+            scheduleAfter(delay) { [weak self] in
+                self?.unmanageOnceClosed(window, wasOnScreen: wasOnScreen, delays: delays)
+            }
+        }
+        // An open window can be off screen too (minimized, just unhidden, on
+        // another Space), so only one that leaves the screen now is closed.
+        let onScreen = backend.isOSWindowOnScreen(id: id) == true
+        if onScreen || !wasOnScreen, let delay = delays.first {
+            checkAgain(after: delay, wasOnScreen: onScreen, delays: delays.dropFirst())
+            return
+        }
+        guard !isSettling else { return }
+        if appStillExposes(windowID: id, pid: window.pid) == false {
+            debugLog("destroyed: \(describe(node)) is closed; unmanaging")
+            unmanage(window: window)
+        } else if !delays.isEmpty {
+            checkAgain(after: 0.5, wasOnScreen: false, delays: [])
+        }
     }
 
     private func windows(of pid: pid_t) -> [AXWindow] { nodes.keys.filter { $0.pid == pid } }
@@ -693,22 +743,7 @@ final class WindowManager {
                    focusIt: backend.focusedWindow(pid: window.pid) == window)
 
         case .windowDestroyed(let element, let pid):
-            let window = AXWindow(element: element, pid: pid)
-            // An app that replaces a window's AX element sends "destroyed" for
-            // the old one. The window server reports a closed native tab as
-            // alive, so read the app's window list after a delay.
-            if let node = nodes[window], let id = node.windowID,
-               backend.isOSWindowAlive(id: id) {
-                scheduleAfter(0.5) { [weak self] in
-                    guard let self, self.nodes[window] != nil else { return }
-                    guard !self.isSettling,
-                          self.appStillExposes(windowID: id, pid: pid) == false else { return }
-                    debugLog("destroyed: \(self.describe(node)) never returned; unmanaging")
-                    self.unmanage(window: window)
-                }
-                return
-            }
-            unmanage(window: window)
+            unmanageOnceClosed(AXWindow(element: element, pid: pid))
 
         case .focusChanged(let pid):
             focusChanged(pid: pid)
@@ -1151,6 +1186,14 @@ final class WindowManager {
             debugLog("focusChanged pid \(pid): dropped; expected fallout from our own park/close")
             return
         }
+        // An app that is still launching doesn't answer, and the read below
+        // would block the main thread until it does.
+        if activated, attempt == 0, observers[pid] == nil,
+           registering.contains(pid) || managedAppPids().contains(pid) {
+            debugLog("focusChanged pid \(pid): waiting for the app to answer")
+            observe(pid: pid)
+            return
+        }
         guard let window = backend.focusedWindow(pid: pid) else {
             // Busy apps time out this read.
             if attempt < 3 {
@@ -1298,29 +1341,24 @@ final class WindowManager {
     private func appLaunched(_ app: NSRunningApplication) {
         guard shouldManage(app: app) else { return }
         observe(pid: app.processIdentifier)
-        scheduleAfter(0.5) { [weak self] in
-            self?.adoptWindows(of: app.processIdentifier)
-            self?.followMissedFocus()
-        }
     }
 
     /// An app launched from a bare executable only becomes a regular app when
     /// it creates its window, after the launch notification.
     func adoptLateApps() {
-        for pid in managedAppPids()
-        where observers[pid] == nil && !lateAdoptionTried.contains(pid) {
-            lateAdoptionTried.insert(pid)
-            log("adopting \(backend.appName(pid: pid) ?? "pid \(pid)"), which became a regular app after launch")
+        for pid in managedAppPids() where observers[pid] == nil {
+            if !seenApps.contains(pid) {
+                log("adopting \(backend.appName(pid: pid) ?? "pid \(pid)"), which became a regular app after launch")
+                repaired("late app adopted")
+            }
             observe(pid: pid)
-            adoptWindows(of: pid)
-            repaired("late app adopted")
         }
     }
 
     func appTerminated(_ pid: pid_t) {
         observers[pid] = nil
-        observeRetries.remove(pid)
-        lateAdoptionTried.remove(pid)
+        registering.remove(pid)
+        seenApps.remove(pid)
         hiddenApps.remove(pid)
         // pids are reused, so drop this pid from these records.
         pendingHides.remove(pid)
@@ -1515,6 +1553,9 @@ final class WindowManager {
         repaired("window element re-bound",
                  count: nodes.keys.filter { !known.contains($0) }.count - adopted)
         adoptLateApps()
+        let unwatchedBefore = unwatched.count
+        for window in unwatched { watch(window) }
+        repaired("window events registered", count: unwatchedBefore - unwatched.count)
         for (window, node) in nodes {
             guard isGone(window, node) else { continue }
             unmanage(window: window)
@@ -1848,6 +1889,7 @@ final class WindowManager {
         }
 
         let fullscreen = Set(visibleWorkspaces.compactMap { $0.fullscreen?.window })
+        var writes: [FrameWrite] = []
         for (window, rect) in result.frames {
             let wasHidden = hiddenWindows.remove(window) != nil
             if assignedFrames[window] != rect {
@@ -1855,15 +1897,13 @@ final class WindowManager {
                 let previous = motions.removeValue(forKey: window)?.shown ?? assignedFrames[window]
                 if let previous, !wasHidden, animates(window, from: previous, to: rect, fullscreen: fullscreen) {
                     motions[window] = Motion(from: previous, to: rect, start: now(), shown: previous)
-                } else if let previous, previous.size == rect.size {
-                    // A move is one AX call; `setFrame` makes three.
-                    backend.setPosition(window, rect.origin)
                 } else {
-                    backend.setFrame(window, rect)
+                    writes.append(previous?.size == rect.size ? .move(window, to: rect.origin) : .resize(window, to: rect))
                 }
                 assignedFrames[window] = rect
             }
         }
+        backend.write(writes)
         lastTiled = Set(result.frames.map(\.0)).subtracting(fullscreen)
         updateFrameClock()
 
@@ -1987,16 +2027,17 @@ final class WindowManager {
         Profiler.op("animate") {
             let now = self.now()
             let duration = config.animationDuration
-            for (window, motion) in motions {
+            backend.write(motions.compactMap { window, motion in
                 step(window, motion, at: duration > 0 ? max(0, now.timeIntervalSince(motion.start) / duration) : 1)
-            }
+            })
             updateFrameClock()
         }
     }
 
-    /// Write the frame for time fraction `t` of the motion. The last step
-    /// writes the target with the call `applyLayout` makes without animation.
-    private func step(_ window: AXWindow, _ motion: Motion, at t: Double) {
+    /// The write for time fraction `t` of the motion, or nil if the frame is on
+    /// screen already. The last step is the write that `applyLayout` makes
+    /// without animation.
+    private func step(_ window: AXWindow, _ motion: Motion, at t: Double) -> FrameWrite? {
         var frame = motion.to
         if t < 1 {
             // Cubic ease-out.
@@ -2009,14 +2050,10 @@ final class WindowManager {
         if frame == motion.to {
             motions[window] = nil
         } else {
-            guard frame != motion.shown else { return }
+            guard frame != motion.shown else { return nil }
             motions[window]?.shown = frame
         }
-        if motion.isMove {
-            backend.setPosition(window, frame.origin)
-        } else {
-            backend.setFrame(window, frame)
-        }
+        return motion.isMove ? .move(window, to: frame.origin) : .resize(window, to: frame)
     }
 
     /// The next pass starts from the frame on screen.
@@ -3020,7 +3057,7 @@ final class WindowManager {
     }
 
     func prepareToExit() {
-        for (window, motion) in motions { step(window, motion, at: 1) }
+        backend.write(motions.compactMap { window, motion in step(window, motion, at: 1) })
         updateFrameClock()
         saveSessionIfChanged()
         restoreParkedWindows(where: isShown)

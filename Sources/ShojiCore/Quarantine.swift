@@ -48,8 +48,9 @@ enum Quarantine {
 
     /// The attribute's value for each app, and when shoji read it. A read is a
     /// synchronous call to the app, and `withoutWindowMoveAnimation` runs on
-    /// every frame change. Main thread only.
+    /// every frame change. Only use it while holding `enhancedCacheLock`.
     private static var enhancedCache: [pid_t: (enabled: Bool, readAt: Date)] = [:]
+    private static let enhancedCacheLock = NSLock()
     /// How long a cached value is used. If the app's value becomes true in
     /// that time, AppKit animates the frames that shoji sets on its windows.
     private static let enhancedCacheTTL: TimeInterval = 30
@@ -60,11 +61,11 @@ enum Quarantine {
     static func withoutWindowMoveAnimation(pid: pid_t, _ body: () -> Void) {
         let app = AXUIElementCreateApplication(pid)
         let wasEnabled: Bool
-        if let cached = enhancedCache[pid], Date().timeIntervalSince(cached.readAt) < enhancedCacheTTL {
+        if let cached = enhancedCacheLock.withLock({ enhancedCache[pid] }), Date().timeIntervalSince(cached.readAt) < enhancedCacheTTL {
             wasEnabled = cached.enabled
         } else {
             wasEnabled = isEnhancedUserInterfaceEnabled(app: app)
-            enhancedCache[pid] = (wasEnabled, Date())
+            enhancedCacheLock.withLock { enhancedCache[pid] = (wasEnabled, Date()) }
         }
         guard wasEnabled else {
             body()

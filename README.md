@@ -9,6 +9,8 @@ Accessibility permissions to function.
 
 ![Demo of shoji: windows tile as they open, move, switch to tabs, split and resize, and a second workspace opens.](docs/demo.webp)
 
+Recorded with `animation_duration 180`. Animation is off by default.
+
 ## Features
 
 - i3-style layouts: `splith`, `splitv`, `tabbed` and `stacking`, nested
@@ -17,7 +19,7 @@ Accessibility permissions to function.
 - i3 config syntax, in `~/.config/shoji/config`
 - Workspaces and layouts restored after a restart
 - Title bars on tabbed and stacked containers
-- Animated window moves, off by default (`animation_duration`)
+- Animated window moves (`animation_duration`)
 - cmd-tab to an app on a hidden workspace switches to that workspace
 - A menu bar item with the current workspace
 

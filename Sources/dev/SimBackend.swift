@@ -191,6 +191,7 @@ final class SimBackend: WindowBackend {
     /// For a busy app, each frame read blocks shoji for the AX timeout.
     private(set) var frameReads = 0
     private(set) var positionWrites: [AXWindow] = []
+    private(set) var raises: [AXWindow] = []
     /// Each `unhideApp` call, with the app that was active. macOS shows the
     /// unhidden windows in front of every app but that one.
     private(set) var unhides: [(pid: pid_t, active: pid_t?)] = []
@@ -287,6 +288,7 @@ final class SimBackend: WindowBackend {
         visibleExits = 0
         frameReads = 0
         positionWrites = []
+        raises = []
         unhides = []
         promotions = 0
     }
@@ -356,6 +358,7 @@ final class SimBackend: WindowBackend {
 
     func raise(_ window: AXWindow) {
         raiseCalls += 1
+        raises.append(window)
         guard let sim = windows[window] else { return }
         if isOnScreen(window) {
             bringToFront([window])

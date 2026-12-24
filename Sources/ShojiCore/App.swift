@@ -52,39 +52,70 @@ func readEnvironmentFlags() {
     profileEnabled = isSetInEnvironment("SHOJI_PROFILE")
 }
 
-/// Global because a signal handler can't capture a local variable.
-private var windowManager: WindowManager!
+/// Global because a signal handler can't capture a local variable. nil until
+/// shoji has Accessibility permission.
+private var windowManager: WindowManager?
+
+private func quit() {
+    guard let windowManager else { exit(0) }
+    windowManager.handle(.exit)
+}
+
+private final class AppDelegate: NSObject, NSApplicationDelegate {
+    // macOS quits an app this way at logout.
+    func applicationWillTerminate(_ notification: Notification) { quit() }
+}
+
+/// Calls `body` on the main queue once the user has granted the permission.
+private func whenTrusted(_ body: @escaping () -> Void) {
+    let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+    if AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary) {
+        DispatchQueue.main.async(execute: body)
+        return
+    }
+    log("waiting for Accessibility permission (System Settings > Privacy & Security > Accessibility)...")
+    let timer = Timer(timeInterval: 1, repeats: true) { timer in
+        guard AXIsProcessTrusted() else { return }
+        timer.invalidate()
+        log("permission granted")
+        body()
+    }
+    RunLoop.main.add(timer, forMode: .common)
+}
+
+private func loadConfig(at path: String) -> (config: Config, warnings: [String]) {
+    var parser = ConfigParser()
+    let config: Config
+    if FileManager.default.fileExists(atPath: path) {
+        config = parser.parseFile(at: path)
+    } else {
+        log("no config at \(path), using built-in i3-style defaults ($mod = option)")
+        config = parser.defaultConfig()
+    }
+    for warning in parser.warnings { log(warning) }
+    return (config, parser.warnings)
+}
+
+private func checkConfig(at path: String) -> Never {
+    let (config, warnings) = loadConfig(at: path)
+    print(warnings.isEmpty ? "config OK (\(config.bindings.count) bindings)" : "config has \(warnings.count) warning(s)")
+    exit(warnings.isEmpty ? 0 : 1)
+}
 
 public func runShoji() {
     readEnvironmentFlags()
     let (configPath, checkOnly, fresh) = parseArguments()
+    if checkOnly { checkConfig(at: configPath) }
+
+    // Before the log file is opened, so that a second shoji doesn't rename the
+    // log of the first.
+    guard InstanceLock.acquire(at: InstanceLock.path) else {
+        log("shoji is already running")
+        exit(1)
+    }
+    AppBundle.logToFileIfStderrIsDiscarded()
     if debugEnabled { log("debug tracing enabled") }
-
-    var parser = ConfigParser()
-    let config: Config
-    if FileManager.default.fileExists(atPath: configPath) {
-        config = parser.parseFile(at: configPath)
-    } else {
-        log("no config at \(configPath), using built-in i3-style defaults ($mod = option)")
-        config = parser.defaultConfig()
-    }
-    for warning in parser.warnings { log(warning) }
-
-    if checkOnly {
-        print(parser.warnings.isEmpty
-              ? "config OK (\(config.bindings.count) bindings)"
-              : "config has \(parser.warnings.count) warning(s)")
-        exit(parser.warnings.isEmpty ? 0 : 1)
-    }
-
-    let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-    if !AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary) {
-        log("waiting for Accessibility permission (System Settings > Privacy & Security > Accessibility)...")
-        while !AXIsProcessTrusted() {
-            Thread.sleep(forTimeInterval: 1.0)
-        }
-        log("permission granted")
-    }
+    if AppBundle.isApp { AppBundle.useLoginShellPath() }
 
     // On the system-wide element, this sets the timeout of every AX call in the
     // process, except calls to an element that has its own timeout.
@@ -92,20 +123,16 @@ public func runShoji() {
 
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-
-    if profileEnabled { Profiler.start() }
-    windowManager = WindowManager(config: config, configPath: configPath,
-                                  backend: profileEnabled ? TimedBackend(AXBackend()) : AXBackend())
+    let delegate = AppDelegate()
+    app.delegate = delegate
 
     for sig in [SIGINT, SIGTERM] {
-        signal(sig) { _ in
-            DispatchQueue.main.async { windowManager.handle(.exit) }
-        }
+        signal(sig) { _ in DispatchQueue.main.async { quit() } }
     }
     // ctrl-T in shoji's terminal, or `kill -INFO`.
     signal(SIGINFO) { _ in
         DispatchQueue.main.async {
-            windowManager.logSweepStatistics()
+            windowManager?.logSweepStatistics()
             Profiler.report()
         }
     }
@@ -115,9 +142,17 @@ public func runShoji() {
         }
     }
 
-    windowManager.restoreSession = !fresh
-    DispatchQueue.main.async {
-        windowManager.start()
+    let menu = MenuBarItem(configPath: configPath, reload: { windowManager?.handle(.reload) }, quit: quit)
+    whenTrusted {
+        if profileEnabled { Profiler.start() }
+        // Read it now; the user can edit it from the menu while the permission is missing.
+        let manager = WindowManager(config: loadConfig(at: configPath).config, configPath: configPath,
+                                    backend: profileEnabled ? TimedBackend(AXBackend()) : AXBackend())
+        manager.restoreSession = !fresh
+        manager.onWorkspaceChange = { menu.workspaceName = $0 }
+        windowManager = manager
+        manager.start()
     }
-    app.run()
+    // `NSApplication.delegate` is a weak reference.
+    withExtendedLifetime(delegate) { app.run() }
 }

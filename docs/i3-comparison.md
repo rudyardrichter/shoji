@@ -15,8 +15,7 @@ a `mode` or `bar` block whole.
   the focused window.
 - `assign` and `no_focus`. `for_window` only supports `floating enable`,
   matched by `app=` and `title=`.
-- A bar. shoji draws title bars, but nothing on screen shows the current
-  workspace.
+- A bar. The menu bar item shows the name of the current workspace.
 - Window borders. A window in a split without a title bar doesn't show that
   it has focus.
 - Moving and resizing windows with the mouse (`floating_modifier`, tiling

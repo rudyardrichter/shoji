@@ -31,6 +31,7 @@ let selfTestSubjects: [(name: String, test: () -> Void)] = [
     ("animation", testAnimation),
     ("fullscreen", testFullscreenAndEdges),
     ("config-blocks", testSkippedConfigBlocks),
+    ("app", testApp),
     ("random-walks", testRandomWalks),
     ("live-backend", testLiveBackend),
 ]
@@ -943,6 +944,44 @@ private func testFloatingRulesAndRaises() {
         _ = pump()
         expect(wm.currentWorkspace.focusedWindow?.window == chat,
                "raise-focus: a click on the float is still focus")
+    }
+
+    // Xcode's settings window floats over its project window. Raising it before
+    // the window that covers it makes it flash on screen.
+    do {
+        let (sim, wm, pump) = makeSim { $0.defaultLayout = .tabbed }
+        let terminal = sim.addWindow(title: "terminal", appName: "Ghostty", frame: CGRect(x: 0, y: 40, width: 800, height: 600))
+        let project = sim.addWindow(title: "project", appName: "Xcode", frame: CGRect(x: 0, y: 40, width: 800, height: 600))
+        let settings = sim.addWindow(title: "settings", appName: "Xcode", frame: CGRect(x: 300, y: 200, width: 500, height: 400),
+                                     ownPid: project.pid, resizable: false)
+        for window in [terminal, project, settings] { wm.manage(window: window, focusIt: true); _ = pump() }
+        expect(wm.currentWorkspace.floating.count == 1, "covered float: the settings window floats")
+        expect(sim.stack.first == settings, "covered float: and is in front while it has focus")
+        wm.handle(.focusModeToggle); _ = pump()
+        sim.resetCounters()
+        wm.handle(.focus(.left)); _ = pump()
+        expect(!sim.raises.contains(settings) && sim.stack.first == terminal,
+               "covered float: isn't raised when another tab covers it")
+        sim.resetCounters()
+        wm.handle(.focus(.right)); _ = pump()
+        expect(!sim.raises.contains(settings) && sim.stack.first == project,
+               "covered float: isn't raised when its own app's tab covers it")
+    }
+
+    // Only half of the float is over the focused window.
+    do {
+        let (sim, wm, pump) = makeSim()
+        let a = sim.addWindow(title: "a", appName: "A", frame: CGRect(x: 0, y: 40, width: 500, height: 500))
+        let b = sim.addWindow(title: "b", appName: "B", frame: CGRect(x: 0, y: 40, width: 500, height: 500))
+        let c = sim.addWindow(title: "c", appName: "C", frame: CGRect(x: 0, y: 40, width: 500, height: 500))
+        let float = sim.addWindow(title: "float", appName: "F", frame: CGRect(x: 520, y: 200, width: 400, height: 300),
+                                  resizable: false)
+        for window in [a, b] { wm.manage(window: window, focusIt: true); _ = pump() }
+        wm.handle(.split(.vertical)); wm.handle(.layout(.tabbed)); _ = pump()
+        for window in [c, float] { wm.manage(window: window, focusIt: true); _ = pump() }
+        wm.handle(.focusModeToggle); wm.handle(.focus(.left)); _ = pump()
+        expect(sim.stack.filter { [a, b, float].contains($0) } == [b, float, a],
+               "half-covered float: is behind the focused tab and in front of the other window")
     }
 }
 
@@ -3156,6 +3195,74 @@ private func testBackgroundApps() {
                "a real activation is never eaten by a stale fallout token, got \(wm.currentWorkspace.name)")
     }
 
+    // Xcode comes to the front while it launches, before shoji can read its
+    // windows, so shoji drops the activation and macOS doesn't send another.
+    do {
+        let (sim, wm, pump) = makeSim { $0.defaultLayout = .tabbed }
+        let terminal = sim.addWindow(title: "terminal", appName: "Ghostty",
+                                     frame: CGRect(x: 0, y: 40, width: 800, height: 600))
+        wm.manage(window: terminal, focusIt: true); _ = pump()
+        let xcode = sim.addWindow(title: "project", appName: "Xcode",
+                                  frame: CGRect(x: 100, y: 80, width: 800, height: 600))
+        sim.unresponsivePids = [xcode.pid]
+        sim.userActivates(xcode); _ = pump()
+        sim.unresponsivePids = []
+        wm.managedAppPids = { [terminal.pid, xcode.pid] }
+        wm.sweep(); _ = pump()
+        expect(wm.currentWorkspace.focusedWindow?.window == xcode && sim.frontmostPid() == xcode.pid,
+               "slow launch: the sweep that adopts the frontmost app's window focuses it")
+        expect(wm.currentWorkspace.name == "1", "slow launch: and stays on the workspace")
+    }
+
+    // The same, but shoji can read the windows before the next sweep.
+    do {
+        let (sim, wm, pump) = makeSim { $0.defaultLayout = .tabbed }
+        let terminal = sim.addWindow(title: "terminal", appName: "Ghostty",
+                                     frame: CGRect(x: 0, y: 40, width: 800, height: 600))
+        wm.manage(window: terminal, focusIt: true); _ = pump()
+        let xcode = sim.addWindow(title: "project", appName: "Xcode",
+                                  frame: CGRect(x: 100, y: 80, width: 800, height: 600))
+        sim.unresponsivePids = [xcode.pid]
+        sim.userActivates(xcode); _ = pump()
+        wm.managedAppPids = { [terminal.pid, xcode.pid] }
+        wm.sweep()
+        sim.unresponsivePids = []
+        _ = pump()
+        expect(wm.currentWorkspace.focusedWindow?.window == xcode,
+               "slow launch: the retry that adopts the frontmost app's window focuses it")
+    }
+
+    // The frontmost app has a window on this workspace, but its focused one is
+    // parked on another. The sweep must not switch to that workspace.
+    do {
+        let (sim, wm, pump) = makeSim()
+        let a1 = sim.addWindow(title: "a1", appName: "A", frame: CGRect(x: 0, y: 40, width: 500, height: 500))
+        wm.manage(window: a1, focusIt: true); _ = pump()
+        wm.handle(.workspace(.named("2"))); _ = pump()
+        let a2 = sim.addWindow(title: "a2", appName: "A", frame: CGRect(x: 0, y: 40, width: 500, height: 500),
+                               ownPid: a1.pid)
+        wm.manage(window: a2, focusIt: true); _ = pump()
+        sim.refocusWithoutActivating(a1)
+        _ = sim.takePendingEvents()
+        wm.sweep(); _ = pump()
+        expect(wm.currentWorkspace.name == "2",
+               "missed focus: a parked focused window doesn't switch the workspace, got \(wm.currentWorkspace.name)")
+    }
+
+    // The sweep runs between a focus command and the activation it requested.
+    do {
+        let (sim, wm, pump) = makeSim()
+        let a = sim.addWindow(title: "a", appName: "A", frame: CGRect(x: 0, y: 40, width: 500, height: 500))
+        let b = sim.addWindow(title: "b", appName: "B", frame: CGRect(x: 0, y: 40, width: 500, height: 500))
+        wm.manage(window: a, focusIt: true); wm.manage(window: b, focusIt: true); _ = pump()
+        wm.handle(.focus(.left))
+        wm.sweep()
+        expect(wm.currentWorkspace.focusedWindow?.window == a,
+               "missed focus: the sweep keeps a focus that macOS hasn't applied yet")
+        _ = pump()
+        expect(sim.frontmostPid() == a.pid, "missed focus: and macOS then applies it")
+    }
+
     // Chrome doesn't always post `windowCreated` for a new window, so shoji
     // adopts it when Chrome activates.
     do {
@@ -5176,6 +5283,64 @@ private func testRandomWalks() {
                 }
             }
         }
+    }
+}
+
+private func testApp() {
+    do {
+        let (sim, wm, pump) = makeSim(screens: [mainScreen, sideScreen])
+        var names: [String] = []
+        wm.onWorkspaceChange = { names.append($0) }
+        wm.handle(.reload); _ = pump()
+        wm.handle(.workspace(.named("3"))); _ = pump()
+        wm.handle(.focusOutput(.named("Side"))); _ = pump()
+        wm.handle(.focusOutput(.named("Main"))); _ = pump()
+        wm.handle(.reload); _ = pump()
+        expect(names == ["1", "3", "2", "3"],
+               "workspace name: reported once for each change, got \(names)")
+
+        // An empty workspace is removed when it's hidden, so 2 has a window.
+        wm.handle(.focusOutput(.named("Side"))); _ = pump()
+        let a = sim.addWindow(title: "a", appName: "A", frame: CGRect(x: 1500, y: 40, width: 600, height: 500))
+        wm.manage(window: a, focusIt: true); _ = pump()
+        wm.handle(.workspace(.named("4"))); _ = pump()
+        wm.handle(.focusOutput(.named("Main"))); _ = pump()
+        names = []
+        wm.handle(.workspace(.named("2"))); _ = pump()
+        expect(names == ["2"],
+               "workspace name: the workspace that leaves the other display isn't reported, got \(names)")
+    }
+
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("shoji-selftest-\(UUID().uuidString)").path
+    defer { try? FileManager.default.removeItem(atPath: directory) }
+
+    do {
+        let path = directory + "/state/lock"
+        expect(InstanceLock.acquire(at: path), "lock: free, and its directory is created")
+        // `flock` treats a second descriptor like one of another process.
+        expect(!InstanceLock.acquire(at: path), "lock: taken")
+    }
+
+    do {
+        func shell(_ name: String, _ body: String) -> String {
+            let path = "\(directory)/\(name)"
+            FileManager.default.createFile(atPath: path, contents: Data("#!/bin/sh\n\(body)\n".utf8),
+                                           attributes: [.posixPermissions: 0o755])
+            return path
+        }
+        let chatty = shell("chatty", "echo 'Welcome back'\nPATH=/tools/bin:$PATH exec /bin/sh -c \"$3\"")
+        expect(AppBundle.loginPath(shell: chatty)?.hasPrefix("/tools/bin:") == true,
+               "login PATH: read after what the profile prints")
+        let helper = shell("helper", "sleep 5 &\nexec /bin/sh -c \"$3\"")
+        expect(AppBundle.loginPath(shell: helper, timeout: 2) != nil,
+               "login PATH: read while a program from the profile still runs")
+        expect(AppBundle.loginPath(shell: shell("fails", "exit 1")) == nil, "login PATH: nil if the shell fails")
+        expect(AppBundle.loginPath(shell: shell("prints", "echo hello")) == nil,
+               "login PATH: nil if the output isn't a PATH")
+        expect(AppBundle.loginPath(shell: shell("hangs", "exec sleep 60"), timeout: 0.2) == nil,
+               "login PATH: nil if the shell hangs")
+        expect(AppBundle.loginPath(shell: directory + "/missing") == nil, "login PATH: nil without a shell")
     }
 }
 

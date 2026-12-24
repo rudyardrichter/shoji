@@ -27,6 +27,9 @@ final class WindowManager {
     private var focusedOutput: Output
     private var current: Workspace { focusedOutput.visible }
     private var previousWorkspaceName: String?
+    /// Called with the name of the focused display's workspace when it changes.
+    var onWorkspaceChange: (String) -> Void = { _ in }
+    private var reportedWorkspaceName: String?
     var screens: () -> [ScreenInfo]
     private var parkCorner: CGPoint
     /// The `screens()` result that `outputs` was last built from.
@@ -219,6 +222,7 @@ final class WindowManager {
         guard attempt > 0 else { return }
         for window in windows(of: pid) { observer.watch(window: window) }
         adoptWindows(of: pid)
+        followMissedFocus()
     }
 
     /// Adopt the app's unmanaged windows in the app's order. Each new tile
@@ -1296,6 +1300,7 @@ final class WindowManager {
         observe(pid: app.processIdentifier)
         scheduleAfter(0.5) { [weak self] in
             self?.adoptWindows(of: app.processIdentifier)
+            self?.followMissedFocus()
         }
     }
 
@@ -1488,7 +1493,8 @@ final class WindowManager {
         repaired("expected event did not come", count: expectedFallout.count)
         expectedFallout.removeAll()
         // The same for a focus request that no focus event answered.
-        if focusRequest != nil { repaired("focus request not answered") }
+        let requestedFocus = focusRequest != nil
+        if requestedFocus { repaired("focus request not answered") }
         focusRequest = nil
         // A sweep can run between the release of cmd and the activation.
         if let pending = appSwitch, pending.committed {
@@ -1542,6 +1548,8 @@ final class WindowManager {
             repaired("windows raised over a late one")
         }
 
+        if !requestedFocus, followMissedFocus() { repaired("focus corrected") }
+
         saveSessionIfChanged()
 
         // The invariants only hold when no relayout is pending.
@@ -1550,6 +1558,21 @@ final class WindowManager {
                 log("INVARIANT VIOLATED: \(violation)")
             }
         }
+    }
+
+    /// Records the focused window of the frontmost app if `focusChanged` missed
+    /// it; macOS doesn't send the activation of a launching app again once its
+    /// windows can be read. Returns false if nothing changed.
+    @discardableResult
+    private func followMissedFocus() -> Bool {
+        // While a focus request is pending, the app in front is the previous one.
+        guard focusRequest == nil, appSwitch == nil,
+              let front = backend.frontmostPid(), hasVisibleWindows(front),
+              let window = backend.focusedWindow(pid: front), let node = nodes[window],
+              // On another workspace, macOS can have activated the app by itself.
+              workspace(of: node) === current, current.focusedWindow !== node else { return false }
+        focusChanged(pid: front)
+        return current.focusedWindow === node
     }
 
     /// Call it once per window in a sweep, because it counts strikes. It also
@@ -1865,6 +1888,10 @@ final class WindowManager {
         if barsEnabled {
             Profiler.op("bars") { titleBars.update(bars: result.bars, config: config) }
         }
+        if current.name != reportedWorkspaceName {
+            reportedWorkspaceName = current.name
+            onWorkspaceChange(current.name)
+        }
     }
 
     /// Call it when a window may have come to the front without shoji.
@@ -1873,8 +1900,22 @@ final class WindowManager {
         scheduleRelayout()
     }
 
+    /// The floating windows that are wholly behind a focused tiled window.
+    private func coveredFloats(_ layout: LayoutResult) -> Set<AXWindow> {
+        let floats = visibleWorkspaces.flatMap(\.floating).map(\.window).filter(layout.raised.contains)
+        guard !floats.isEmpty else { return [] }
+        let focused = Set(visibleWorkspaces.compactMap { $0.focusedWindow?.window })
+        let tiles = layout.frames.filter { focused.contains($0.0) }.map(\.1)
+        return Set(floats.filter { float in
+            guard !focused.contains(float), let frame = backend.frame(of: float) else { return false }
+            return tiles.contains { $0.contains(frame) }
+        })
+    }
+
     private func raise(_ layout: LayoutResult) {
-        for window in layout.raised {
+        // It would show for a moment before the raise of the window that covers it.
+        let covered = coveredFloats(layout)
+        for window in layout.raised where !covered.contains(window) {
             backend.raise(window)
         }
         // The focused output's window goes last; a raise makes a window

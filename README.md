@@ -1,3 +1,5 @@
+<img src="docs/icon.png" width="128" alt="">
+
 # shoji
 
 shoji is a small i3-style tiling window manager for macOS.
@@ -17,6 +19,7 @@ Accessibility permissions to function.
 - Title bars on tabbed and stacked containers
 - Animated window moves, off by default (`animation_duration`)
 - cmd-tab to an app on a hidden workspace switches to that workspace
+- A menu bar item with the current workspace
 
 Not implemented: IPC, binding modes, the scratchpad, marks and a bar. See
 [docs/i3-comparison.md](docs/i3-comparison.md) for the differences from i3.
@@ -24,27 +27,26 @@ Not implemented: IPC, binding modes, the scratchpad, marks and a bar. See
 ## Install
 
 ```sh
-make setup    # install config to ~/.config/shoji/config, binary to /usr/local/bin
-shoji
+make setup    # install Shoji.app to /Applications, config to ~/.config/shoji/config
 ```
 
-Without make:
+Open Shoji from `/Applications`. On the first launch, macOS asks for
+Accessibility permission. You may also have to grant it again after a rebuild.
+The menu bar item has Open Config, Reload Config and Start at Login.
+
+To run it from a terminal instead:
 
 ```sh
-swift build -c release --product shoji
-mkdir -p ~/.config/shoji
-cp config.example ~/.config/shoji/config
-.build/release/shoji
+make install-cli    # link /usr/local/bin/shoji to the app
+shoji
 ```
-
-On the first launch, macOS asks for Accessibility permission. You may also have
-to grant it again after a rebuild.
 
 `$mod` is set to Option by default. `config.example` has the full set of
 bindings. Without a config file, shoji uses a smaller built-in set.
 
-shoji requires macOS 13 or later, and Swift 5.9 to build. It runs in the
-foreground and logs to stderr.
+shoji requires macOS 13 or later, and Swift 5.9 to build. The app logs to
+`~/Library/Logs/Shoji.log`, and the `shoji` command logs to stderr. In the app,
+`exec` bindings use the `PATH` of your login shell.
 
 ## Implementation
 

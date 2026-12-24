@@ -5,7 +5,8 @@ import AppKit
 extension String: @retroactive Error {}
 
 func log(_ message: String) {
-    FileHandle.standardError.write(Data("\(ProcessInfo.processInfo.processName): \(message)\n".utf8))
+    // The `write` that doesn't throw aborts the process if the disk is full.
+    try? FileHandle.standardError.write(contentsOf: Data("\(ProcessInfo.processInfo.processName): \(message)\n".utf8))
 }
 
 /// Verbose tracing, enabled with --debug or SHOJI_DEBUG=1.
@@ -102,6 +103,24 @@ enum HideResistanceStore {
 
     static func save(_ names: Set<String>) {
         StateFile.write(Data((names.sorted().joined(separator: "\n") + "\n").utf8), to: path)
+    }
+}
+
+/// Two window managers would move each other's windows.
+enum InstanceLock {
+    static let path = StateFile.path("lock")
+
+    /// False if another process has the lock. The kernel releases it when the
+    /// process exits.
+    static func acquire(at path: String) -> Bool {
+        try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent,
+                                                 withIntermediateDirectories: true)
+        let file = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard file >= 0 else {
+            log("can't open \(path): \(String(cString: strerror(errno)))")
+            return true
+        }
+        return flock(file, LOCK_EX | LOCK_NB) == 0
     }
 }
 

@@ -85,27 +85,16 @@ final class MenuBarItem: NSObject, NSMenuDelegate {
         }
     }
 
-    /// Two sliding panels, each with a lattice.
+    /// The app icon in one color: a paper pane with a board above it and one
+    /// to its right.
     private static let icon: NSImage = {
-        let image = NSImage(size: NSSize(width: 18, height: 16), flipped: false) { _ in
-            NSColor.black.setStroke()
-            let frame = NSBezierPath(roundedRect: NSRect(x: 1.75, y: 1.75, width: 14.5, height: 12.5),
-                                     xRadius: 1.5, yRadius: 1.5)
-            frame.move(to: NSPoint(x: 9, y: 1.75))
-            frame.line(to: NSPoint(x: 9, y: 14.25))
-            frame.lineWidth = 1.5
-            frame.stroke()
-            let lattice = NSBezierPath()
-            for y in [6.0, 10.0] {
-                lattice.move(to: NSPoint(x: 2, y: y))
-                lattice.line(to: NSPoint(x: 16, y: y))
-            }
-            for x in [5.5, 12.5] {
-                lattice.move(to: NSPoint(x: x, y: 2))
-                lattice.line(to: NSPoint(x: x, y: 14))
-            }
-            lattice.lineWidth = 0.75
-            lattice.stroke()
+        let image = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { _ in
+            NSBezierPath(roundedRect: NSRect(x: 1, y: 1, width: 14, height: 14), xRadius: 3.25, yRadius: 3.25).addClip()
+            NSColor.black.setFill()
+            NSRect(x: 1, y: 1, width: 9, height: 9).fill()
+            NSColor.black.withAlphaComponent(0.45).setFill()
+            NSRect(x: 1, y: 11, width: 14, height: 4).fill()
+            NSRect(x: 11, y: 1, width: 4, height: 9).fill()
             return true
         }
         image.isTemplate = true

@@ -42,7 +42,10 @@ final class WindowManager {
     private var assignedFrames: [AXWindow: CGRect] = [:]
     /// Windows that are parked or belong to a hidden app.
     private var hiddenWindows: Set<AXWindow> = []
-    private var hiddenApps: Set<pid_t> = []
+    private var hiddenApps: Set<pid_t> = [] {
+        didSet { for pid in oldValue.subtracting(hiddenApps) { lastUnhidden[pid] = now() } }
+    }
+    private var lastUnhidden: [pid_t: Date] = [:]
     /// Apps whose off-workspace windows are parked because the app isn't hidden.
     private var refusedHide: Set<pid_t> = []
     /// Apps whose hide has failed before. `retire` parks their windows at once
@@ -93,6 +96,9 @@ final class WindowManager {
         self.focusedOutput = self.outputs[0]
         self.parkCorner = hiddenCornerPoint(for: infos)
         self.knownScreens = infos
+        backend.onAnswer = { [weak self] pid, windows, missed in
+            self?.appAnswered(pid, windows: windows, missed: missed)
+        }
     }
 
     /// Test hook.
@@ -181,6 +187,7 @@ final class WindowManager {
         } else {
             applyLayout()
         }
+        AXTimeouts.set(AXTimeouts.whileRunning)
         log("managing \(nodes.count) windows across \(workspaces.count) workspace(s) on \(outputs.count) output(s)")
     }
 
@@ -224,13 +231,83 @@ final class WindowManager {
         }
     }
 
+    /// A busy app answers again. While it was busy, shoji couldn't read its
+    /// windows or raise and focus them.
+    private func appAnswered(_ pid: pid_t, windows listed: [AXWindow]?, missed: MissedCalls) {
+        // The app can have replaced a window's element, so call the node's.
+        let writes = missed.writes.values.map { (node: nodes[$0.window], write: $0) }
+        let unminimized = missed.unminimized.compactMap { nodes[$0] }
+        // After wake, `reconcileAfterWake` does the rest.
+        if !isSettling { _ = adopt(listed, of: pid) }
+        backend.write(writes.map { node, write in node.map { write.with($0.window) } ?? write })
+        for node in unminimized { backend.unminimize(node.window) }
+        guard !isSettling else {
+            focusRetries[pid] = nil
+            return
+        }
+        for window in windows(of: pid) where unwatched.contains(window) { watch(window) }
+        // The Dock can still have a window that was just unminimized.
+        let justUnminimized = Set(unminimized.map(\.window))
+        let minimized = nodes.filter { !justUnminimized.contains($0.key) }.mapValues(\.minimized)
+        backend.survey(pids: [], windows: windows(of: pid)) { [weak self] survey in
+            _ = self?.update(from: survey, minimizedBefore: minimized)
+        }
+        // `park` leaves a floating window where it is if it can't read the frame.
+        if !hiddenApps.contains(pid), heldHides[pid] == nil {
+            for window in windows(of: pid) where hiddenWindows.contains(window) {
+                if let node = nodes[window], node.parent == nil, node.stashedFrame == nil { park(window) }
+            }
+        }
+        if missed.focus, let here = current.focusedWindow?.window, here.pid == pid,
+           backend.frontmostPid() == pid {
+            // The app's own focused window is from before the request.
+            focusRetries[pid] = nil
+            requestFocus(here)
+        } else if let retry = focusRetries[pid], !retry.activated || reportedActive == pid {
+            retryFocus(pid)
+        } else {
+            focusRetries[pid] = nil
+            followMissedFocus()
+        }
+        parkIfEscaped(pid)
+        // Now and not in a scheduled relayout, because the backend waits longer
+        // for a slow app during this call.
+        if missed.raise || missed.focus { lastRaised.removeAll() }
+        applyLayout()
+        // `raiseOnceShown` didn't wait for it while it was busy.
+        if lateToShow.remove(pid) != nil {
+            appearing.insert(pid)
+            raiseOnceShown()
+        }
+    }
+
+    /// Records the titles and minimized states in the survey. Returns how many
+    /// minimized states were wrong. `minimizedBefore` is what shoji had recorded
+    /// before the survey; an event can have changed it since.
+    private func update(from survey: Survey, minimizedBefore: [AXWindow: Bool]) -> Int {
+        var corrected = 0
+        for (window, node) in nodes {
+            if let title = survey.titles[window] { retitle(node, title) }
+            if let minimized = survey.minimized[window], node.minimized == minimizedBefore[window],
+               node.minimized != minimized {
+                corrected += 1
+                minimizeChanged(node, to: minimized)
+            }
+        }
+        return corrected
+    }
+
     /// Windows whose app was too busy to register shoji for their events. The
     /// sweep registers again.
     private var unwatched: Set<AXWindow> = []
 
     private func watch(_ window: AXWindow) {
         guard let observer = observers[window.pid] else { return }
-        if observer.watch(window: window) { unwatched.remove(window) } else { unwatched.insert(window) }
+        if !backend.isBusy(pid: window.pid), observer.watch(window: window) {
+            unwatched.remove(window)
+        } else {
+            unwatched.insert(window)
+        }
     }
 
     /// Adopt the app's unmanaged windows in the app's order. Each new tile
@@ -238,8 +315,11 @@ final class WindowManager {
     /// windows or it left one out; the app may still be creating it.
     @discardableResult
     func adoptWindows(of pid: pid_t) -> Bool {
+        adopt(backend.windowsOfApp(pid: pid), of: pid)
+    }
+
+    private func adopt(_ windows: [AXWindow]?, of pid: pid_t) -> Bool {
         var previous: WindowNode?
-        let windows = backend.windowsOfApp(pid: pid)
         debugLog("adopt: pid \(pid) (\(backend.appName(pid: pid) ?? "?")) lists"
                  + " \(windows.map { "\($0.count) window(s)" } ?? "no answer")")
         // If the list couldn't be read, the next sweep reads it again.
@@ -297,7 +377,8 @@ final class WindowManager {
         }
 
         guard hasUsableSize(window) else { return nil }
-        let node = makeNode(for: window, id: windowID)
+        let canTile = backend.isStandardWindow(window) && backend.isResizable(window)
+        guard let node = makeNode(for: window, id: windowID) else { return nil }
 
         // A window with a remembered placement is back: put it where it was,
         // not on the current workspace.
@@ -335,7 +416,7 @@ final class WindowManager {
         let ruleFloats = config.floatingRules.contains {
             $0.matches(app: node.appName, title: node.lastKnownTitle)
         }
-        if !ruleFloats && backend.isStandardWindow(window) && backend.isResizable(window) {
+        if !ruleFloats && canTile {
             insertIntoTree(node, workspace: current, after: after)
         } else {
             current.floating.append(node)
@@ -367,14 +448,17 @@ final class WindowManager {
         return false
     }
 
-    /// The caller must put the node on a workspace.
-    private func makeNode(for window: AXWindow, id windowID: UInt32?) -> WindowNode {
+    /// The caller must put the node on a workspace. nil if the app is busy, since
+    /// what shoji read about the window can then be wrong; `appAnswered` adopts it.
+    private func makeNode(for window: AXWindow, id windowID: UInt32?) -> WindowNode? {
+        let title = backend.title(of: window)
+        guard let minimized = backend.isMinimized(window), !backend.isBusy(pid: window.pid) else { return nil }
         let node = WindowNode(window: window)
         node.windowID = windowID
         if let id = windowID { nodesByWindowID[id] = node }
-        node.lastKnownTitle = backend.title(of: window) ?? ""
+        node.lastKnownTitle = title ?? ""
         node.appName = backend.appName(pid: window.pid) ?? ""
-        node.minimized = backend.isMinimized(window)
+        node.minimized = minimized
         nodes[window] = node
         watch(window)
         return node
@@ -473,17 +557,26 @@ final class WindowManager {
 
         // Focus moved first, so macOS doesn't pick the next frontmost app.
         retireIfOffScreen(pid: window.pid)
+        if !managesWindows(of: window.pid) { heldHides[window.pid] = nil }
     }
 
     /// Delays between the checks in `unmanageOnceClosed`, 0.5 s in total.
     private static let closeCheckDelays =
         Array(repeating: 0.01, count: 10) + Array(repeating: 0.1, count: 4)
 
+    /// False if the window is minimized or its app is hidden or was just
+    /// unhidden. Doesn't detect a window on another Space.
+    private func isExpectedOnScreen(_ window: AXWindow) -> Bool {
+        guard let node = nodes[window], isShown(window), !node.minimized,
+              !hiddenApps.contains(window.pid) else { return false }
+        return lastUnhidden[window.pid].map { now().timeIntervalSince($0) > 1 } ?? true
+    }
+
     /// Call it when the window's AX element is destroyed. An app that replaces
     /// the element of an open window destroys the old one too. A closed window
     /// can still be on screen then, and the window server can list its ID long
     /// after that (a native tab).
-    private func unmanageOnceClosed(_ window: AXWindow, wasOnScreen: Bool = false,
+    private func unmanageOnceClosed(_ window: AXWindow, wasOnScreen: Bool,
                                     delays: ArraySlice<Double> = closeCheckDelays[...]) {
         guard let node = nodes[window] else { return }
         guard let id = node.windowID, backend.isOSWindowAlive(id: id) else {
@@ -496,7 +589,7 @@ final class WindowManager {
             }
         }
         // An open window can be off screen too (minimized, just unhidden, on
-        // another Space), so only one that leaves the screen now is closed.
+        // another Space), so only one that was on screen before is closed.
         let onScreen = backend.isOSWindowOnScreen(id: id) == true
         if onScreen || !wasOnScreen, let delay = delays.first {
             checkAgain(after: delay, wasOnScreen: onScreen, delays: delays.dropFirst())
@@ -609,7 +702,7 @@ final class WindowManager {
             guard let window = live[saved.id], window.pid == saved.pid,
                   backend.launchTime(pid: saved.pid) == saved.launched,
                   nodes[window] == nil else { return nil }
-            let node = makeNode(for: window, id: saved.id)
+            guard let node = makeNode(for: window, id: saved.id) else { return nil }
             node.customTitle = saved.customTitle
             node.preFullscreenFrame = saved.preFullscreenFrame
             count += 1
@@ -743,7 +836,8 @@ final class WindowManager {
                    focusIt: backend.focusedWindow(pid: window.pid) == window)
 
         case .windowDestroyed(let element, let pid):
-            unmanageOnceClosed(AXWindow(element: element, pid: pid))
+            let window = AXWindow(element: element, pid: pid)
+            unmanageOnceClosed(window, wasOnScreen: isExpectedOnScreen(window))
 
         case .focusChanged(let pid):
             focusChanged(pid: pid)
@@ -752,10 +846,7 @@ final class WindowManager {
             focusChanged(pid: pid, activated: true)
 
         case .titleChanged(let window):
-            if let node = nodes[window] {
-                node.lastKnownTitle = backend.title(of: window) ?? node.lastKnownTitle
-                if let ws = workspace(of: node), isVisible(ws) { refreshBars() }
-            }
+            if let node = nodes[window], let title = backend.title(of: window) { retitle(node, title) }
 
         case .windowMovedOrResized(let window):
             guard let node = nodes[window], let ws = workspace(of: node), isVisible(ws) else { return }
@@ -766,28 +857,40 @@ final class WindowManager {
                 guard isMouseDown() else { return }
                 // The moves of a window in motion are our steps, not a drag.
                 if motions[window] == nil, temporarilyParked[window] == nil,
-                   let assigned = assignedFrames[window], let actual = backend.frame(of: window),
-                   assigned.differs(from: actual, tolerance: 2) {
+                   let assigned = assignedFrames[window],
+                   // If the app is busy, assume that the user dragged it.
+                   backend.frame(of: window).map({ assigned.differs(from: $0, tolerance: 2) })
+                       ?? backend.isBusy(pid: window.pid) {
                     assignedFrames[window] = nil
                     scheduleSnapbackAfterDrag()
                 }
             }
 
         case .minimizeChanged(let window):
-            guard let node = nodes[window] else { return }
-            node.minimized = backend.isMinimized(window)
-            if let ws = workspace(of: node), isVisible(ws) {
-                if node.minimized, ws === current, current.focusedWindow === node,
-                   let next = current.allWindows.first(where: { !$0.minimized && $0 !== node }) {
-                    focus(node: next)
-                } else {
-                    scheduleRelayout()
-                }
-            } else if heldHides[window.pid] != nil {
-                // An app in `heldHides` isn't hidden yet, so a window taken out
-                // of the Dock is on screen.
-                parkUntilHidden([window])
+            guard let node = nodes[window], let minimized = backend.isMinimized(window) else { return }
+            minimizeChanged(node, to: minimized)
+        }
+    }
+
+    private func retitle(_ node: WindowNode, _ title: String) {
+        guard title != node.lastKnownTitle else { return }
+        node.lastKnownTitle = title
+        if let ws = workspace(of: node), isVisible(ws) { refreshBars() }
+    }
+
+    private func minimizeChanged(_ node: WindowNode, to minimized: Bool) {
+        node.minimized = minimized
+        if let ws = workspace(of: node), isVisible(ws) {
+            if minimized, ws === current, current.focusedWindow === node,
+               let next = current.allWindows.first(where: { !$0.minimized && $0 !== node }) {
+                focus(node: next)
+            } else {
+                scheduleRelayout()
             }
+        } else if heldHides[node.window.pid] != nil {
+            // An app in `heldHides` isn't hidden yet, so a window taken out
+            // of the Dock is on screen.
+            parkUntilHidden([node.window])
         }
     }
 
@@ -819,13 +922,32 @@ final class WindowManager {
         var reasserted = false
     }
     private var focusRequest: FocusRequest?
+    /// Apps that shoji activated, until macOS reports it or the next sweep.
+    private var requestedActivations: Set<pid_t> = []
 
     private func requestFocus(_ window: AXWindow) {
-        focusRequest = FocusRequest(pid: window.pid, window: window)
-        Profiler.asyncBegin("focus → answered", pid: window.pid)
+        // macOS doesn't report the active app as activated.
+        if backend.frontmostPid() != window.pid { requestedActivations.insert(window.pid) }
+        // macOS doesn't send an event if the window already has focus.
+        if hasFocus(window) {
+            focusRequest = nil
+        } else {
+            focusRequest = FocusRequest(pid: window.pid, window: window)
+            Profiler.asyncBegin("focus → answered", pid: window.pid)
+        }
         backend.focus(window)
         // After `backend.focus`, so Finder is only hidden once focus is requested elsewhere.
         endStandIn()
+        // macOS doesn't report an app active again if it still is, so this is the
+        // only chance to drop its hide.
+        if heldHides[window.pid] != nil { releaseHeldHides() }
+    }
+
+    /// False if a request for another window is pending, since that window can
+    /// still take the focus.
+    private func hasFocus(_ window: AXWindow) -> Bool {
+        if let pending = focusRequest, pending.window != window { return false }
+        return backend.frontmostPid() == window.pid && backend.focusedWindow(pid: window.pid) == window
     }
 
     /// Focuses Finder if the workspace is empty.
@@ -849,7 +971,7 @@ final class WindowManager {
             standIn = pid
         }
         // A pending focus request for a window would still bring its app in front of Finder.
-        if backend.frontmostPid() == pid, focusRequest?.window == nil {
+        if backend.frontmostPid() == pid, focusRequest?.window == nil, !backend.isAppHidden(pid: pid) {
             focusRequest = nil
             return
         }
@@ -861,6 +983,8 @@ final class WindowManager {
         guard let pid = standIn else { return }
         standIn = nil
         retireIfOffScreen(pid: pid)
+        // Activating it brought its window on another display to the front.
+        if hasVisibleWindows(pid) { raiseAgain() }
     }
 
     private func reassert(_ request: FocusRequest) {
@@ -952,30 +1076,24 @@ final class WindowManager {
         }
     }
 
-    /// Windows at `parkCorner` that shoji will move back, with the position to
+    /// Windows at `parkCorner` that shoji will move back, with the frame to
     /// restore:
     /// - A window of a workspace that left the screen, until its app's hide
     ///   takes effect. A cmd-tab shows a hidden app's windows before shoji can
     ///   move them.
     /// - A window behind others (`windowsBehind`) whose app was just unhidden,
     ///   until those in front are raised (`raiseOnceShown`).
-    private var temporarilyParked: [AXWindow: CGPoint] = [:]
+    private var temporarilyParked: [AXWindow: CGRect] = [:]
     var temporarilyParkedForTests: Set<AXWindow> { Set(temporarilyParked.keys) }
 
     /// Move the windows to the corner, in the given order.
     private func parkUntilHidden(_ windows: [AXWindow]) {
-        // Each AX call to a busy app blocks for the AX timeout, so after one
-        // failed read skip the app; its windows stay on screen until the hide.
-        var busy: Set<pid_t> = []
         for window in windows {
+            // The windows of a busy app stay on screen until the hide.
             guard let node = nodes[window], temporarilyParked[window] == nil, !node.minimized,
-                  !isShown(window), !busy.contains(window.pid),
-                  !hiddenApps.contains(window.pid) else { continue }
-            guard let origin = backend.frame(of: window)?.origin else {
-                busy.insert(window.pid)
-                continue
-            }
-            temporarilyParked[window] = origin
+                  !isShown(window), !hiddenApps.contains(window.pid),
+                  let frame = backend.frame(of: window) else { continue }
+            temporarilyParked[window] = frame
             backend.setPosition(window, parkCorner)
         }
     }
@@ -989,9 +1107,9 @@ final class WindowManager {
     }
 
     private func restoreParkedWindows(where selected: (AXWindow) -> Bool) {
-        for (window, origin) in temporarilyParked where selected(window) {
+        for (window, frame) in temporarilyParked where selected(window) {
             temporarilyParked[window] = nil
-            backend.setPosition(window, origin)
+            backend.setPosition(window, frame.origin)
         }
     }
 
@@ -1046,8 +1164,9 @@ final class WindowManager {
     /// macOS shows the app's windows later, in front of every app but the
     /// active one. A raise before that doesn't keep the others in front.
     private func unhide(pid: pid_t) {
+        // Before the unhide, so the move is unseen.
+        if hiddenApps.remove(pid) != nil { parkWindowsOffScreen(of: pid) }
         backend.unhideApp(pid: pid)
-        hiddenApps.remove(pid)
         appearing.insert(pid)
         raiseOnceShown()
     }
@@ -1059,7 +1178,8 @@ final class WindowManager {
             guard let self, self.appearanceCount == appearance else { return }
             // A window on another macOS Space never shows, so stop after 0.3 s.
             let missing = self.appearing.filter { !self.hasShown($0) }
-            if attempt < 30, !missing.isEmpty {
+            // A busy app only shows its windows once it answers.
+            if attempt < 30, missing.contains(where: { !self.backend.isBusy(pid: $0) }) {
                 self.raiseOnceShown(attempt: attempt + 1)
                 return
             }
@@ -1099,14 +1219,24 @@ final class WindowManager {
     /// sweep. Some send activation events nonstop, and each refocus flickers.
     private var refocusedAwayFrom: Set<pid_t> = []
 
-    /// Apps with a focused-window read retry pending. A busy app sends bursts
-    /// of focus events, and each read can block the main thread for a second,
-    /// so each app has one retry chain at a time.
-    private var focusRetryInFlight: Set<pid_t> = []
+    /// A focus event whose focused window couldn't be read. An app can send
+    /// bursts of focus events, so each app has one at a time.
+    private struct FocusRetry {
+        let attempt: Int
+        var activated: Bool
+    }
+    private var focusRetries: [pid_t: FocusRetry] = [:]
+    var hasPendingFocusRetryForTests: Bool { !focusRetries.isEmpty }
+
+    private func retryFocus(_ pid: pid_t) {
+        guard let retry = focusRetries[pid] else { return }
+        focusChanged(pid: pid, attempt: retry.attempt, activated: retry.activated)
+    }
 
     /// `activated` is true for NSWorkspace's activation notification, and
     /// false for an AX event, where the app changed its own focused window.
     private func focusChanged(pid: pid_t, attempt: Int = 0, activated: Bool = false) {
+        let isOurs = activated && attempt == 0 && requestedActivations.remove(pid) != nil
         if activated, attempt == 0 {
             reportedActive = pid
             releaseHeldHides()
@@ -1115,15 +1245,16 @@ final class WindowManager {
         // shoji requested this Finder activation, so it isn't the user's.
         if reapFallbackRequest(confirmedBy: pid) {
             debugLog("focusChanged pid \(pid): answers our fallback request")
-            if attempt > 0 { focusRetryInFlight.remove(pid) }
+            if attempt > 0 { focusRetries[pid] = nil }
             return
         }
-        if attempt == 0, focusRetryInFlight.contains(pid) {
+        if attempt == 0, focusRetries[pid] != nil {
             debugLog("focusChanged pid \(pid): coalesced into the in-flight retry chain")
+            if activated { focusRetries[pid]?.activated = true }
             return
         }
         var continuing = false
-        defer { if !continuing { focusRetryInFlight.remove(pid) } }
+        defer { if !continuing { focusRetries[pid] = nil } }
 
         guard !renamePrompt.isOpen, !titleBars.isRenaming else {
             debugLog("focusChanged pid \(pid): dropped; rename in progress")
@@ -1146,7 +1277,7 @@ final class WindowManager {
         // shoji left this app frontmost, so a focused-window change isn't the
         // user's, but an activation is; shoji doesn't activate an app it will hide.
         if heldHides[pid] != nil {
-            guard activated else {
+            guard activated, !isOurs else {
                 debugLog("focusChanged pid \(pid): dropped; shoji holds the hide of this app")
                 return
             }
@@ -1195,14 +1326,15 @@ final class WindowManager {
             return
         }
         guard let window = backend.focusedWindow(pid: pid) else {
-            // Busy apps time out this read.
-            if attempt < 3 {
+            if backend.isBusy(pid: pid) {
+                debugLog("focusChanged pid \(pid): the app is busy; `appAnswered` tries again")
+                continuing = true
+                focusRetries[pid] = FocusRetry(attempt: max(attempt, 1), activated: activated)
+            } else if attempt < 3 {
                 debugLog("focusChanged pid \(pid): focused-window read failed, retry \(attempt + 1)/3")
                 continuing = true
-                focusRetryInFlight.insert(pid)
-                scheduleAfter(0.3) { [weak self] in
-                    self?.focusChanged(pid: pid, attempt: attempt + 1, activated: activated)
-                }
+                focusRetries[pid] = FocusRetry(attempt: attempt + 1, activated: activated)
+                scheduleAfter(0.3) { [weak self] in self?.retryFocus(pid) }
             } else {
                 debugLog("focusChanged pid \(pid): DROPPED after 3 retries; focus state may now be stale")
             }
@@ -1235,6 +1367,9 @@ final class WindowManager {
         if userSwitched {
             debugLog("focusChanged pid \(pid): answers the user's app switch")
             onlyTheUserCouldHaveDoneThis = true
+        } else if attempt > 0, let pending = focusRequest, pending.pid != pid {
+            // shoji has requested another focus since the event.
+            onlyTheUserCouldHaveDoneThis = false
         }
         if !isVisible(workspace) {
             focusArrived(on: node, offScreen: workspace, userSwitched: userSwitched,
@@ -1298,7 +1433,7 @@ final class WindowManager {
             return
         }
         if !userSwitched, let here = current.focusedWindow, here.window.pid != pid,
-           backend.isAppHidden(pid: here.window.pid) {
+           !hiddenApps.contains(here.window.pid), backend.isAppHidden(pid: here.window.pid) {
             debugLog("focusChanged pid \(pid): promotion after a stale hide buried"
                      + " \(describe(here)); unhiding and re-focusing instead of following")
             unhide(pid: here.window.pid)
@@ -1330,6 +1465,7 @@ final class WindowManager {
         guard !request.reasserted, let window = request.window else {
             debugLog("focusChanged pid \(pid): \(event) again; dropping the request, keeping the focus record")
             focusRequest = nil
+            raiseAgain()
             return
         }
         debugLog("focusChanged pid \(pid): \(event); sending the request again, keeping the focus record")
@@ -1362,10 +1498,13 @@ final class WindowManager {
         hiddenApps.remove(pid)
         // pids are reused, so drop this pid from these records.
         pendingHides.remove(pid)
+        lastUnhidden[pid] = nil
         heldHides[pid] = nil
         expectedFallout.remove(pid)
+        requestedActivations.remove(pid)
         refusedHide.remove(pid)
         hideResistant.remove(pid)
+        focusRetries[pid] = nil
         if standIn == pid { standIn = nil }
         for window in windows(of: pid) { unmanage(window: window) }
     }
@@ -1440,6 +1579,7 @@ final class WindowManager {
     /// Make the screen match the tree.
     func reconcileAfterWake() {
         settlingUntil = .distantPast
+        focusRetries.removeAll()
         pendingHides.removeAll()
         expectedFallout.removeAll()
         appSwitch = nil
@@ -1458,6 +1598,7 @@ final class WindowManager {
                 hiddenApps.remove(pid)
             } else if backend.isAppHidden(pid: pid) {
                 hiddenApps.insert(pid)
+                if standIn == pid { standIn = nil }
             } else {
                 // `retire` does nothing for an app in `hiddenApps`.
                 hiddenApps.remove(pid)
@@ -1465,9 +1606,7 @@ final class WindowManager {
             }
         }
         applyLayout()
-        if let node = current.focusedWindow {
-            requestFocus(node.window)
-        }
+        requestFocusOnCurrentWorkspace()
         sweep(afterWake: true)
         log("post-wake reconcile complete (workspace \(current.name))")
     }
@@ -1510,12 +1649,25 @@ final class WindowManager {
         }
     }
 
+    private var surveyCount = 0
+    private var surveyInFlight: Int?
+
     func sweep(afterWake: Bool = false) {
-        sweepIsAfterWake = afterWake
-        Profiler.span("sweep") { sweepNow() }
+        guard surveyInFlight == nil || afterWake else { return }
+        surveyCount += 1
+        let id = surveyCount
+        surveyInFlight = id
+        let minimized = nodes.mapValues(\.minimized)
+        backend.survey(pids: Array(observers.keys), windows: Array(nodes.keys)) { [weak self] survey in
+            // A sweep after wake replaces the one that started before it.
+            guard let self, self.surveyInFlight == id else { return }
+            self.surveyInFlight = nil
+            self.sweepIsAfterWake = afterWake
+            Profiler.span("sweep") { self.sweepNow(survey, minimizedBefore: minimized) }
+        }
     }
 
-    private func sweepNow() {
+    private func sweepNow(_ survey: Survey, minimizedBefore: [AXWindow: Bool]) {
         // While settling, busy apps list no windows and replaced elements read
         // as new windows. `reconcileAfterWake` sweeps afterwards.
         if isSettling {
@@ -1530,10 +1682,14 @@ final class WindowManager {
         // can't drop a later event that the user causes.
         repaired("expected event did not come", count: expectedFallout.count)
         expectedFallout.removeAll()
-        // The same for a focus request that no focus event answered.
+        if !sweepIsAfterWake { requestedActivations.removeAll() }
+        // The same for a focus request that no focus event answered, except the
+        // one that `reconcileAfterWake` just made.
         let requestedFocus = focusRequest != nil
-        if requestedFocus { repaired("focus request not answered") }
-        focusRequest = nil
+        if requestedFocus, !sweepIsAfterWake {
+            repaired("focus request not answered")
+            focusRequest = nil
+        }
         // A sweep can run between the release of cmd and the activation.
         if let pending = appSwitch, pending.committed {
             if pending.seenBySweep {
@@ -1547,7 +1703,7 @@ final class WindowManager {
         refocusedAwayFrom.removeAll()
         sweepHeldHides()
         let known = Set(nodes.keys)
-        for pid in observers.keys { adoptWindows(of: pid) }
+        for pid in observers.keys { _ = adopt(survey.windows[pid], of: pid) }
         let adopted = nodes.count - known.count
         repaired("window adopted", count: adopted)
         repaired("window element re-bound",
@@ -1556,23 +1712,15 @@ final class WindowManager {
         let unwatchedBefore = unwatched.count
         for window in unwatched { watch(window) }
         repaired("window events registered", count: unwatchedBefore - unwatched.count)
+        repaired("minimized state corrected", count: update(from: survey, minimizedBefore: minimizedBefore))
         for (window, node) in nodes {
-            guard isGone(window, node) else { continue }
+            // shoji managed the window after the survey.
+            guard let liveness = survey.liveness[window] else { continue }
+            guard isGone(window, node, liveness) else { continue }
             unmanage(window: window)
             repaired("dead window removed")
         }
-        // Park the off-workspace windows of apps that unhid themselves. Skip
-        // `pendingHides`, which `verifyHidden` handles, and apps whose focused
-        // window is being read; the user may have switched to them.
-        for pid in hiddenApps
-        where !pendingHides.contains(pid) && !focusRetryInFlight.contains(pid)
-            && !backend.isAppHidden(pid: pid) {
-            debugLog("sweep: pid \(pid) escaped hiding; parking its off-workspace windows")
-            hiddenApps.remove(pid)
-            parkOffWorkspaceWindows(of: pid)
-            scheduleRelayout()
-            repaired("escaped app parked")
-        }
+        for pid in hiddenApps where parkIfEscaped(pid) { repaired("escaped app parked") }
         // A hide can take effect after a later unhide, which hides an app whose
         // windows are on a visible workspace.
         for pid in Set(windowsOnScreen.map(\.pid))
@@ -1601,6 +1749,20 @@ final class WindowManager {
         }
     }
 
+    /// Parks the off-workspace windows of an app that unhid itself. It skips
+    /// `pendingHides`, which `verifyHidden` handles, and an app whose focused
+    /// window is being read; the user may have switched to it.
+    @discardableResult
+    private func parkIfEscaped(_ pid: pid_t) -> Bool {
+        guard hiddenApps.contains(pid), !pendingHides.contains(pid), focusRetries[pid] == nil,
+              !backend.isAppHidden(pid: pid) else { return false }
+        debugLog("pid \(pid) escaped hiding; parking its off-workspace windows")
+        hiddenApps.remove(pid)
+        parkOffWorkspaceWindows(of: pid)
+        scheduleRelayout()
+        return true
+    }
+
     /// Records the focused window of the frontmost app if `focusChanged` missed
     /// it; macOS doesn't send the activation of a launching app again once its
     /// windows can be read. Returns false if nothing changed.
@@ -1616,15 +1778,11 @@ final class WindowManager {
         return current.focusedWindow === node
     }
 
-    /// Call it once per window in a sweep, because it counts strikes. It also
-    /// re-reads the minimized state of a live window.
-    private func isGone(_ window: AXWindow, _ node: WindowNode) -> Bool {
-        switch backend.liveness(of: window) {
+    /// Call it once per window in a sweep, because it counts strikes.
+    private func isGone(_ window: AXWindow, _ node: WindowNode, _ liveness: WindowLiveness) -> Bool {
+        switch liveness {
         case .alive:
             invalidStrikes[window] = nil
-            let minimized = backend.isMinimized(window)
-            if node.minimized != minimized { repaired("minimized state corrected") }
-            node.minimized = minimized
             return false
 
         case .dead:
@@ -1700,6 +1858,8 @@ final class WindowManager {
     /// windows are only parked, so only park `standIn` and apps that don't hide.
     private func retire(pid: pid_t) {
         guard !hiddenApps.contains(pid), managesWindows(of: pid) else { return }
+        // It would look like the user's switch back to the app.
+        focusRetries[pid] = nil
         if pid == standIn {
             parkOffWorkspaceWindows(of: pid)
             return
@@ -1859,7 +2019,7 @@ final class WindowManager {
 
         // Before the unhide below, so a window is in position when it shows.
         restoreParkedWindows { window in
-            let waits = appearing.contains(window.pid) && behind[window]?.origin == temporarilyParked[window]
+            let waits = appearing.contains(window.pid) && behind[window]?.origin == temporarilyParked[window]?.origin
             return isShown(window) && !waits
         }
 
@@ -1907,14 +2067,11 @@ final class WindowManager {
         lastTiled = Set(result.frames.map(\.0)).subtracting(fullscreen)
         updateFrameClock()
 
-        // Park an app's off-workspace windows before unhiding it, so the move
-        // is unseen.
         var zOrderDisturbed = false
         for pid in hiddenApps.intersection(windowsOnScreen.map(\.pid))
             .subtracting(behindArrival(result.frames)) {
-            parkWindowsOffScreen(of: pid)
             for (window, rect) in behind where window.pid == pid && temporarilyParked[window] == nil {
-                temporarilyParked[window] = rect.origin
+                temporarilyParked[window] = rect
                 backend.setPosition(window, parkCorner)
             }
             unhide(pid: pid)
@@ -1980,16 +2137,15 @@ final class WindowManager {
     /// Keeps an existing `stashedFrame`; the window may be parked, and then
     /// its frame is the corner.
     private func park(_ window: AXWindow) {
-        // For a window in `temporarilyParked`, stash its earlier position.
-        let held = temporarilyParked.removeValue(forKey: window)
-        if let node = nodes[window], node.parent == nil, node.stashedFrame == nil {
-            var frame = backend.frame(of: window)
-            if let held { frame?.origin = held }
-            node.stashedFrame = frame
-        }
         hiddenWindows.insert(window)
         cancelMotion(window)
         assignedFrames[window] = nil
+        if let node = nodes[window], node.parent == nil, node.stashedFrame == nil {
+            // Without its frame, shoji couldn't move it back.
+            guard let frame = temporarilyParked[window] ?? backend.frame(of: window) else { return }
+            node.stashedFrame = frame
+        }
+        temporarilyParked[window] = nil
         backend.setPosition(window, parkCorner)
     }
 
@@ -2074,14 +2230,17 @@ final class WindowManager {
 
     // MARK: - Focus
 
-    private func focus(node: WindowNode) {
+    /// `unmanage` focuses the next window if this one had focus.
+    private func unmanageIfDead(_ node: WindowNode) -> Bool {
         // Unlike an AX read, this check doesn't time out on a busy app.
-        // `unmanage` focuses the next window if this one had focus.
-        if let id = node.windowID, !backend.isOSWindowAlive(id: id) {
-            debugLog("focus: \(describe(node)) is a dead OS window; unmanaging instead")
-            unmanage(window: node.window)
-            return
-        }
+        guard let id = node.windowID, !backend.isOSWindowAlive(id: id) else { return false }
+        debugLog("focus: \(describe(node)) is a dead OS window; unmanaging instead")
+        unmanage(window: node.window)
+        return true
+    }
+
+    private func focus(node: WindowNode) {
+        if unmanageIfDead(node) { return }
         guard let workspace = workspace(of: node) else {
             debugLog("focus: NO-OP; \(describe(node)) belongs to no workspace (orphaned node?)")
             return
@@ -2390,6 +2549,11 @@ final class WindowManager {
             if let node = focusing { focus(node: node) }
             return
         }
+        if let node = focusing ?? target.focusedWindow, unmanageIfDead(node) {
+            // `unmanage` drops a workspace that this leaves empty.
+            switchTo(workspace: workspaceNamed(target.name))
+            return
+        }
         let old = current
         let destination = output(of: target)
         previousWorkspaceName = old.name
@@ -2424,6 +2588,11 @@ final class WindowManager {
         guard let node = current.focusedWindow, destination !== current else { return }
 
         let wasTiled = node.parent != nil
+        let floatingFrame = wasTiled || !isVisible(destination) ? nil : backend.frame(of: node.window)
+        if !wasTiled, isVisible(destination), floatingFrame == nil {
+            debugLog("move: NO-OP; can't read the frame of \(describe(node))")
+            return
+        }
         current.remove(node)
         if wasTiled {
             insertIntoTree(node, workspace: destination)
@@ -2436,7 +2605,7 @@ final class WindowManager {
         destination.recordFocus(node)
 
         if isVisible(destination) {
-            if node.parent == nil, let frame = backend.frame(of: node.window) {
+            if let frame = floatingFrame {
                 let from = focusedOutput.frame, to = output(of: destination).frame
                 backend.setFrame(node.window, frame.offsetBy(dx: to.minX - from.minX, dy: to.minY - from.minY))
             }
@@ -2635,7 +2804,11 @@ final class WindowManager {
             current.fullscreen = nil
         } else {
             if node.parent == nil, node.preFullscreenFrame == nil {
-                node.preFullscreenFrame = backend.frame(of: node.window)
+                guard let frame = backend.frame(of: node.window) else {
+                    debugLog("fullscreen: NO-OP; can't read the frame of \(describe(node))")
+                    return
+                }
+                node.preFullscreenFrame = frame
             }
             current.fullscreen = node
         }
@@ -3057,6 +3230,7 @@ final class WindowManager {
     }
 
     func prepareToExit() {
+        backend.stopSkippingBusyApps()
         backend.write(motions.compactMap { window, motion in step(window, motion, at: 1) })
         updateFrameClock()
         saveSessionIfChanged()

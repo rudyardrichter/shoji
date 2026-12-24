@@ -325,8 +325,7 @@ final class TimedBackend: WindowBackend {
     func isStandardWindow(_ w: AXWindow) -> Bool { Profiler.op("ax.isStandard", pid: w.pid) { inner.isStandardWindow(w) } }
     func isResizable(_ w: AXWindow) -> Bool { Profiler.op("ax.isResizable", pid: w.pid) { inner.isResizable(w) } }
     func isTransientPopup(_ w: AXWindow) -> Bool { Profiler.op("ax.isTransientPopup", pid: w.pid) { inner.isTransientPopup(w) } }
-    func isMinimized(_ w: AXWindow) -> Bool { Profiler.op("ax.isMinimized", pid: w.pid) { inner.isMinimized(w) } }
-    func liveness(of w: AXWindow) -> WindowLiveness { Profiler.op("ax.liveness", pid: w.pid) { inner.liveness(of: w) } }
+    func isMinimized(_ w: AXWindow) -> Bool? { Profiler.op("ax.isMinimized", pid: w.pid) { inner.isMinimized(w) } }
     func frame(of w: AXWindow) -> CGRect? { Profiler.op("ax.frame", pid: w.pid) { inner.frame(of: w) } }
     func size(of w: AXWindow) -> CGSize? { Profiler.op("ax.size", pid: w.pid) { inner.size(of: w) } }
     func setFrame(_ w: AXWindow, _ rect: CGRect) { Profiler.op("ax.setFrame", pid: w.pid) { inner.setFrame(w, rect) } }
@@ -363,5 +362,14 @@ final class TimedBackend: WindowBackend {
     func isOSWindowOnScreen(id: UInt32) -> Bool? { Profiler.op("cg.isWindowOnScreen") { inner.isOSWindowOnScreen(id: id) } }
     func observe(pid: pid_t, handler: @escaping (AXEvent) -> Void, ready: @escaping (WindowObserver?) -> Void) {
         inner.observe(pid: pid, handler: handler, ready: ready)
+    }
+    func isBusy(pid: pid_t) -> Bool { inner.isBusy(pid: pid) }
+    func stopSkippingBusyApps() { inner.stopSkippingBusyApps() }
+    var onAnswer: (pid_t, [AXWindow]?, MissedCalls) -> Void {
+        get { inner.onAnswer }
+        set { inner.onAnswer = newValue }
+    }
+    func survey(pids: [pid_t], windows: [AXWindow], done: @escaping (Survey) -> Void) {
+        inner.survey(pids: pids, windows: windows, done: done)
     }
 }

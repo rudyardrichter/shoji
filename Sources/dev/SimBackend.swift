@@ -57,20 +57,23 @@ final class SimBackend: WindowBackend {
     private enum Request {
         case hide(pid_t, deferred: Bool)
         case show(pid_t)
-        case activate(pid_t)
+        case activate(pid_t, refocused: Bool)
         case rekey(AXWindow)
         case frontmost(pid_t)
         case orderOut(AXWindow, released: Bool)
         case register(pid_t, (WindowObserver?) -> Void)
+        case survey(Survey, (Survey) -> Void)
+        case close(AXWindow)
     }
     private var requests: [Request] = []
 
     var hasUndeferredRequests: Bool {
-        requests.contains {
+        !answeringAgain.isEmpty || requests.contains {
             switch $0 {
             case .hide(_, true): return false
             case .show(let pid): return !slowToShow.contains(pid)
             case .register(let pid, _): return !unresponsivePids.contains(pid)
+            case .close(let window): return !unresponsivePids.contains(window.pid)
             default: return true
             }
         }
@@ -82,6 +85,7 @@ final class SimBackend: WindowBackend {
     var asyncHides = false
 
     func settleRequests(includingDeferredHides: Bool = false) {
+        deliverAnswers()
         let outstanding = requests
         requests.removeAll()
         for request in outstanding {
@@ -95,10 +99,15 @@ final class SimBackend: WindowBackend {
                 requests.append(request)
             case .show(let pid):
                 show(pid)
-            case .activate(let pid):
-                activePid = pid
+            case .activate(let pid, let refocused):
                 if let window = focusedByPid[pid] { bringToFront([window]) }
-                pending.append(.appActivated(pid))
+                // macOS only reports a change.
+                if activePid != pid {
+                    pending.append(.appActivated(pid))
+                } else if refocused {
+                    pending.append(.focusChanged(pid))
+                }
+                activePid = pid
             case .frontmost(let pid):
                 activePid = pid
             case .orderOut(let window, let released):
@@ -107,6 +116,12 @@ final class SimBackend: WindowBackend {
                 requests.append(request)
             case .register(_, let ready):
                 ready(Observer(sim: self))
+            case .close(let window) where unresponsivePids.contains(window.pid):
+                requests.append(request)
+            case .close(let window):
+                close(window)
+            case .survey(let survey, let done):
+                done(survey)
             case .rekey(let window):
                 guard windows[window] != nil else { continue }
                 focusedByPid[window.pid] = window
@@ -197,10 +212,8 @@ final class SimBackend: WindowBackend {
     /// In production each read blocks the main thread for up to the AX timeout.
     private(set) var focusedWindowCalls = 0
 
-    /// Apps whose frame, liveness, window-list and focused-window reads time out.
+    /// Apps whose AX calls time out.
     var unresponsivePids: Set<pid_t> = []
-    /// For a busy app, each frame read blocks shoji for the AX timeout.
-    private(set) var frameReads = 0
     private(set) var positionWrites: [AXWindow] = []
     private(set) var raises: [AXWindow] = []
     /// Each `unhideApp` call, with the app that was active. macOS shows the
@@ -239,10 +252,19 @@ final class SimBackend: WindowBackend {
                                     refusesHide: refusesHide, raiseFocuses: raiseFocuses,
                                     declinesFocus: declinesFocus, popup: popup,
                                     id: nextWindowID)
+        // A hidden app's new window is hidden too.
+        if order.contains(where: { $0.pid == pid }), order.allSatisfy({ $0.pid != pid || windows[$0]?.hidden == true }) {
+            windows[window]?.hidden = true
+        }
         order.append(window)
         stack.insert(window, at: 0)
         if focusedByPid[pid] == nil || popup { focusedByPid[pid] = window }
         return window
+    }
+
+    func setTitle(_ title: String, of window: AXWindow) {
+        windows[window]?.title = title
+        pending.append(.titleChanged(window))
     }
 
     /// The user (or the app) minimizes a window; AX reports it a moment later.
@@ -305,9 +327,9 @@ final class SimBackend: WindowBackend {
         focusCalls = 0
         activateFallbackCalls = 0
         focusedWindowCalls = 0
+        timeouts = 0
         visibleMoves = 0
         visibleExits = 0
-        frameReads = 0
         positionWrites = []
         raises = []
         unhides = []
@@ -333,9 +355,60 @@ final class SimBackend: WindowBackend {
         pending.append(.windowMovedOrResized(window))
     }
 
+    // MARK: busy apps
+
+    private var busy = BusyApps()
+    var onAnswer: (pid_t, [AXWindow]?, MissedCalls) -> Void = { _, _, _ in } {
+        // The next run of shoji on this simulator.
+        didSet { skipsBusyApps = true }
+    }
+    func isBusy(pid: pid_t) -> Bool { busy.contains(pid) }
+    /// Apps that are too slow for every call except those during `onAnswer`, for
+    /// which shoji waits longer.
+    var slowPids: Set<pid_t> = []
+    private var isCatchingUp = false
+    /// In production each one outside `survey` blocks the main thread for the AX
+    /// timeout.
+    private(set) var timeouts = 0
+    /// By app, the calls it still answers before it hangs.
+    var callsUntilHang: [pid_t: Int] = [:]
+
+    /// The window's state, or nil if the app doesn't answer.
+    private func ask(_ window: AXWindow) -> SimWindow? {
+        answers(window.pid) ? windows[window] : nil
+    }
+
+    private var skipsBusyApps = true
+    func stopSkippingBusyApps() {
+        skipsBusyApps = false
+        write(busy.pids.compactMap { busy.remove($0) }.flatMap(\.writes.values))
+    }
+
+    private func answers(_ pid: pid_t) -> Bool {
+        guard skipsBusyApps else { return true }
+        if let left = callsUntilHang[pid] {
+            callsUntilHang[pid] = left > 0 ? left - 1 : nil
+            if left == 0 { unresponsivePids.insert(pid) }
+        }
+        if unresponsivePids.contains(pid) || slowPids.contains(pid) && !isCatchingUp,
+           busy.insert(pid) { timeouts += 1 }
+        return !busy.contains(pid)
+    }
+
+    private var answeringAgain: Set<pid_t> { busy.pids.subtracting(unresponsivePids) }
+
+    private func deliverAnswers() {
+        for pid in answeringAgain {
+            guard let missed = busy.remove(pid) else { continue }
+            isCatchingUp = true
+            onAnswer(pid, windowsOfApp(pid: pid), missed)
+            isCatchingUp = false
+        }
+    }
+
     // MARK: WindowBackend
 
-    func title(of window: AXWindow) -> String? { windows[window]?.title }
+    func title(of window: AXWindow) -> String? { ask(window)?.title }
     func appName(pid: pid_t) -> String? {
         windows.first { $0.key.pid == pid }?.value.appName
     }
@@ -346,31 +419,64 @@ final class SimBackend: WindowBackend {
         return launchTimes[pid] ?? Int64(pid) * 1_000_000
     }
     func role(of window: AXWindow) -> String? {
-        windows[window] != nil ? kAXWindowRole : nil
+        ask(window).flatMap { $0.valid ? kAXWindowRole : nil }
     }
-    func isStandardWindow(_ window: AXWindow) -> Bool { windows[window]?.standard ?? false }
-    func isResizable(_ window: AXWindow) -> Bool { windows[window]?.resizable ?? false }
-    func isTransientPopup(_ window: AXWindow) -> Bool { windows[window]?.popup ?? false }
-    func isMinimized(_ window: AXWindow) -> Bool { windows[window]?.minimized ?? false }
-    func liveness(of window: AXWindow) -> WindowLiveness {
-        if unresponsivePids.contains(window.pid) { return .unknown }
-        guard let sim = windows[window] else { return .dead }
-        return sim.valid ? .alive : .dead
+    func isStandardWindow(_ window: AXWindow) -> Bool { ask(window)?.standard ?? false }
+    func isResizable(_ window: AXWindow) -> Bool { ask(window)?.resizable ?? false }
+    func isTransientPopup(_ window: AXWindow) -> Bool { ask(window)?.popup ?? false }
+    func isMinimized(_ window: AXWindow) -> Bool? {
+        guard answers(window.pid) else { return nil }
+        return windows[window]?.minimized ?? false
     }
     func frame(of window: AXWindow) -> CGRect? {
-        frameReads += 1
-        if unresponsivePids.contains(window.pid) { return nil }
-        return windows[window]?.frame
+        return busy.frame(of: window) ?? ask(window)?.frame
     }
-    func size(of window: AXWindow) -> CGSize? { windows[window]?.frame.size }
+    func size(of window: AXWindow) -> CGSize? { ask(window)?.frame.size }
+
+    /// Whether `survey` delivers its result at the next `settleRequests`.
+    var asyncSurveys = false
+
+    func survey(pids: [pid_t], windows asked: [AXWindow], done: @escaping (Survey) -> Void) {
+        var survey = Survey()
+        for pid in pids where !unresponsivePids.contains(pid) { survey.windows[pid] = listedWindows(pid) }
+        for window in asked {
+            // It waits longer than the main thread, and it doesn't make an app busy.
+            guard !unresponsivePids.contains(window.pid) else {
+                survey.liveness[window] = .unknown
+                continue
+            }
+            survey.liveness[window] = windows[window]?.valid == true ? .alive : .dead
+            guard windows[window]?.valid == true else { continue }
+            survey.minimized[window] = windows[window]?.minimized
+            survey.titles[window] = windows[window]?.title
+        }
+        if asyncSurveys { requests.append(.survey(survey, done)) } else { done(survey) }
+    }
+
+    func write(_ writes: [FrameWrite]) {
+        for write in writes {
+            switch write {
+            case .move(let window, let origin): setPosition(window, origin)
+            case .resize(let window, let frame): setFrame(window, frame)
+            }
+        }
+    }
 
     func setFrame(_ window: AXWindow, _ rect: CGRect) {
+        guard answers(window.pid) else {
+            busy.missed(.resize(window, to: rect))
+            return
+        }
         setFrameCalls += 1
         guard let sim = windows[window] else { return }
         move(window, to: rounded(rect, for: sim))
     }
 
     func setPosition(_ window: AXWindow, _ point: CGPoint) {
+        guard answers(window.pid) else {
+            busy.missed(.move(window, to: point))
+            return
+        }
         setPositionCalls += 1
         positionWrites.append(window)
         guard let sim = windows[window] else { return }
@@ -378,6 +484,10 @@ final class SimBackend: WindowBackend {
     }
 
     func raise(_ window: AXWindow) {
+        guard answers(window.pid) else {
+            busy.missedRaise(window.pid)
+            return
+        }
         raiseCalls += 1
         raises.append(window)
         guard let sim = windows[window] else { return }
@@ -393,12 +503,19 @@ final class SimBackend: WindowBackend {
     }
 
     func focus(_ window: AXWindow) {
-        guard let target = windows[window] else { return }
+        guard windows.keys.contains(where: { $0.pid == window.pid }) else { return }
         focusCalls += 1
+        let isBusy = !answers(window.pid)
+        busy.missedFocus(window.pid)
         // macOS unhides all of an app's windows when it activates the app.
         unhide(window.pid)
-        if !target.declinesFocus { focusedByPid[window.pid] = window }
-        if !ignoresActivation.contains(window.pid) { requests.append(.activate(window.pid)) }
+        let refocused = windows[window]?.declinesFocus == false && !isBusy && focusedByPid[window.pid] != window
+        if refocused { focusedByPid[window.pid] = window }
+        if !ignoresActivation.contains(window.pid) {
+            requests.append(.activate(window.pid, refocused: refocused))
+        } else if refocused, activePid == window.pid {
+            pending.append(.focusChanged(window.pid))
+        }
     }
 
     /// Whether `close` works like `closeSlowly`.
@@ -406,6 +523,10 @@ final class SimBackend: WindowBackend {
 
     func close(_ window: AXWindow) {
         guard windows[window] != nil else { return }
+        if unresponsivePids.contains(window.pid) {
+            requests.append(.close(window))
+            return
+        }
         if closesSlowly {
             closeSlowly(window)
             return
@@ -417,6 +538,10 @@ final class SimBackend: WindowBackend {
     }
 
     func unminimize(_ window: AXWindow) {
+        guard answers(window.pid) else {
+            busy.missedUnminimize(window)
+            return
+        }
         guard windows[window] != nil else { return }
         windows[window]?.minimized = false
         pending.append(.minimizeChanged(window))
@@ -442,7 +567,7 @@ final class SimBackend: WindowBackend {
         activateFallbackCalls += 1
         let pid = finderPid ?? -1
         unhide(pid)
-        requests.append(.activate(pid))
+        requests.append(.activate(pid, refocused: false))
         return pid
     }
 
@@ -490,17 +615,24 @@ final class SimBackend: WindowBackend {
 
     /// Like kAXWindowsAttribute, doesn't list destroyed or invalid elements.
     func windowsOfApp(pid: pid_t) -> [AXWindow]? {
-        if unresponsivePids.contains(pid) { return nil }
-        return order.filter { $0.pid == pid && windows[$0]?.valid == true }
+        answers(pid) ? listedWindows(pid) : nil
+    }
+
+    private func listedWindows(_ pid: pid_t) -> [AXWindow] {
+        order.filter { $0.pid == pid && windows[$0]?.valid == true }
     }
 
     func focusedWindow(pid: pid_t) -> AXWindow? {
         focusedWindowCalls += 1
-        if unresponsivePids.contains(pid) { return nil }
+        guard answers(pid) else { return nil }
+        // When its focused window closes, the app focuses its next one.
+        if let focused = focusedByPid[pid], windows[focused]?.valid != true {
+            focusedByPid[pid] = stack.first { $0.pid == pid && windows[$0]?.valid == true }
+        }
         return focusedByPid[pid]
     }
 
-    func windowID(of window: AXWindow) -> UInt32? { windows[window]?.id }
+    func windowID(of window: AXWindow) -> UInt32? { ask(window)?.id }
 
     func isOSWindowAlive(id: UInt32) -> Bool {
         windows.values.contains { $0.id == id }
@@ -514,7 +646,10 @@ final class SimBackend: WindowBackend {
         let observesApp = true
         init(sim: SimBackend) { self.sim = sim }
         func watch(window: AXWindow) -> Bool {
-            guard !sim.unresponsivePids.contains(window.pid) else { return false }
+            guard !sim.unresponsivePids.contains(window.pid) else {
+                sim.timeouts += 1
+                return false
+            }
             sim.watched.insert(window)
             return true
         }

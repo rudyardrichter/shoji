@@ -117,9 +117,7 @@ public func runShoji() {
     if debugEnabled { log("debug tracing enabled") }
     if AppBundle.isApp { AppBundle.useLoginShellPath() }
 
-    // On the system-wide element, this sets the timeout of every AX call in the
-    // process, except calls to an element that has its own timeout.
-    AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.5)
+    AXTimeouts.set(AXTimeouts.atStartup)
 
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)

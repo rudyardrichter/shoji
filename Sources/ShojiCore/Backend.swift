@@ -7,13 +7,80 @@ enum FrameWrite {
     case move(AXWindow, to: CGPoint)
     case resize(AXWindow, to: CGRect)
 
-    var pid: pid_t {
+    var window: AXWindow {
         switch self {
-        case .move(let window, _), .resize(let window, _): return window.pid
+        case .move(let window, _), .resize(let window, _): return window
+        }
+    }
+    var pid: pid_t { window.pid }
+
+    func with(_ window: AXWindow) -> FrameWrite {
+        switch self {
+        case .move(_, let origin): return .move(window, to: origin)
+        case .resize(_, let frame): return .resize(window, to: frame)
         }
     }
 }
 
+/// The state of apps and windows, read without blocking the main thread.
+struct Survey {
+    /// Without the apps that didn't answer.
+    var windows: [pid_t: [AXWindow]] = [:]
+    var liveness: [AXWindow: WindowLiveness] = [:]
+    /// Without the windows whose app didn't answer, as is `titles`.
+    var minimized: [AXWindow: Bool] = [:]
+    var titles: [AXWindow: String] = [:]
+}
+
+/// The calls that shoji didn't make to an app because it was busy.
+struct MissedCalls {
+    /// One for each window. A move after a resize is merged into it.
+    fileprivate(set) var writes: [AXWindow: FrameWrite] = [:]
+    fileprivate(set) var unminimized: Set<AXWindow> = []
+    fileprivate(set) var raise = false
+    fileprivate(set) var focus = false
+}
+
+/// The apps that didn't answer a call in time. Main thread only.
+struct BusyApps {
+    private var apps: [pid_t: MissedCalls] = [:]
+    var pids: Set<pid_t> { Set(apps.keys) }
+
+    func contains(_ pid: pid_t) -> Bool { apps[pid] != nil }
+
+    /// Returns false if the app was busy already.
+    mutating func insert(_ pid: pid_t) -> Bool {
+        guard apps[pid] == nil else { return false }
+        apps[pid] = MissedCalls()
+        return true
+    }
+
+    mutating func remove(_ pid: pid_t) -> MissedCalls? { apps.removeValue(forKey: pid) }
+
+    // These do nothing if the app isn't busy.
+
+    mutating func missed(_ write: FrameWrite) {
+        guard let app = apps[write.pid] else { return }
+        if case .move(let window, let origin) = write, case .resize(_, let frame)? = app.writes[window] {
+            apps[write.pid]?.writes[window] = .resize(window, to: CGRect(origin: origin, size: frame.size))
+        } else {
+            apps[write.pid]?.writes[write.window] = write
+        }
+    }
+    mutating func missedUnminimize(_ window: AXWindow) { apps[window.pid]?.unminimized.insert(window) }
+    mutating func missedRaise(_ pid: pid_t) { apps[pid]?.raise = true }
+    mutating func missedFocus(_ pid: pid_t) { apps[pid]?.focus = true }
+
+    /// The frame that the window will have.
+    func frame(of window: AXWindow) -> CGRect? {
+        guard case .resize(_, let frame)? = apps[window.pid]?.writes[window] else { return nil }
+        return frame
+    }
+}
+
+/// While an app is busy, the reads return nil or false without asking it, except
+/// that `frame` returns the frame of a missed resize. `onAnswer` gets the calls
+/// that weren't made.
 protocol WindowBackend: AnyObject {
     func title(of window: AXWindow) -> String?
     func appName(pid: pid_t) -> String?
@@ -25,8 +92,7 @@ protocol WindowBackend: AnyObject {
     func isResizable(_ window: AXWindow) -> Bool
     /// A popup the app draws as a real window (Chrome's extensions menu).
     func isTransientPopup(_ window: AXWindow) -> Bool
-    func isMinimized(_ window: AXWindow) -> Bool
-    func liveness(of window: AXWindow) -> WindowLiveness
+    func isMinimized(_ window: AXWindow) -> Bool?
     func frame(of window: AXWindow) -> CGRect?
     func size(of window: AXWindow) -> CGSize?
     func setFrame(_ window: AXWindow, _ rect: CGRect)
@@ -72,25 +138,108 @@ protocol WindowBackend: AnyObject {
     /// the app answers the registration for its notifications. nil if there's no
     /// such app or it doesn't answer in time.
     func observe(pid: pid_t, handler: @escaping (AXEvent) -> Void, ready: @escaping (WindowObserver?) -> Void)
-}
-
-extension WindowBackend {
-    func write(_ writes: [FrameWrite]) {
-        for write in writes { apply(write) }
-    }
-
-    fileprivate func apply(_ write: FrameWrite) {
-        switch write {
-        case .move(let window, let origin): setPosition(window, origin)
-        case .resize(let window, let frame): setFrame(window, frame)
-        }
-    }
+    /// Whether the app didn't answer a call in time and hasn't answered since.
+    func isBusy(pid: pid_t) -> Bool
+    /// Called when a busy app answers, with its windows.
+    var onAnswer: (pid_t, [AXWindow]?, MissedCalls) -> Void { get set }
+    /// Makes the missed writes, and calls busy apps from then on. shoji exits, so
+    /// it can't wait for their answers.
+    func stopSkippingBusyApps()
+    /// Reads the window lists of the apps and the state of the windows without
+    /// blocking, and calls `done` on the main thread.
+    func survey(pids: [pid_t], windows: [AXWindow], done: @escaping (Survey) -> Void)
 }
 
 // MARK: - Live backend
 
 final class AXBackend: WindowBackend {
-    func title(of window: AXWindow) -> String? { window.title }
+    // MARK: busy apps
+
+    private var busy = BusyApps()
+    private var skipsBusyApps = true
+    /// The timeout for the calls that a slow app missed, or it would never get
+    /// them. It doubles each time the app is too slow for them again.
+    private struct Patience {
+        var seconds = AXTimeouts.whileRunning
+        var raisedAt = Date()
+        var hasExpired: Bool { Date().timeIntervalSince(raisedAt) > 60 }
+    }
+    private var patience: [pid_t: Patience] = [:]
+    /// True while an app gets the calls it missed. Its patience then applies to
+    /// every app, since a raise can involve them all.
+    private var isCatchingUp = false
+    var onAnswer: (pid_t, [AXWindow]?, MissedCalls) -> Void = { _, _, _ in }
+
+    func isBusy(pid: pid_t) -> Bool {
+        markBusyApps()
+        return busy.contains(pid)
+    }
+
+    func stopSkippingBusyApps() {
+        skipsBusyApps = false
+        write(busy.pids.compactMap { busy.remove($0) }.flatMap(\.writes.values))
+    }
+
+    private func ask<T>(_ pid: pid_t, orElse fallback: T, _ call: () -> T) -> T {
+        guard !busy.contains(pid) else { return fallback }
+        let answer = call()
+        markBusyApps()
+        return busy.contains(pid) ? fallback : answer
+    }
+
+    private func markBusyApps() {
+        for pid in AXTimeouts.take() where skipsBusyApps && busy.insert(pid) {
+            debugLog("busy: pid \(pid) didn't answer; not waiting for it")
+            var delay = 0.0
+            if isCatchingUp {
+                let seconds = min((patience[pid] ?? Patience()).seconds * 2, 1)
+                patience[pid] = Patience(seconds: seconds)
+                // The main thread was blocked for at least `seconds`.
+                delay = Double(seconds) * 3
+            }
+            awaitAnswer(from: pid, after: delay)
+        }
+    }
+
+    private func awaitAnswer(from pid: pid_t, after delay: TimeInterval) {
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + delay) { [weak self] in
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, AXTimeouts.inBackground)
+            var list: CFTypeRef?
+            let asked = Date()
+            let result = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &list)
+            // An app without an AX server fails at once, every time.
+            let failedAtOnce = Date().timeIntervalSince(asked) < 0.1
+            let windows = (list as? [AXUIElement])?.map { AXWindow(element: $0, pid: pid) }
+            let hasExited = kill(pid, 0) != 0 && errno == ESRCH
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if hasExited {
+                    _ = self.busy.remove(pid)
+                    self.patience[pid] = nil
+                } else if result == .cannotComplete {
+                    self.awaitAnswer(from: pid, after: failedAtOnce ? min(max(delay * 2, 0.02), 3) : 0)
+                } else {
+                    self.answered(pid, windows)
+                }
+            }
+        }
+    }
+
+    private func answered(_ pid: pid_t, _ windows: [AXWindow]?) {
+        guard let missed = busy.remove(pid) else { return }
+        debugLog("busy: pid \(pid) answers again; it missed \(missed.writes.count) write(s)")
+        if patience[pid]?.hasExpired == true { patience[pid] = nil }
+        AXTimeouts.set((patience[pid] ?? Patience()).seconds)
+        isCatchingUp = true
+        onAnswer(pid, windows, missed)
+        isCatchingUp = false
+        AXTimeouts.set(AXTimeouts.whileRunning)
+    }
+
+    // MARK: windows
+
+    func title(of window: AXWindow) -> String? { ask(window.pid, orElse: nil) { window.title } }
     func appName(pid: pid_t) -> String? {
         NSRunningApplication(processIdentifier: pid)?.localizedName
     }
@@ -103,36 +252,96 @@ final class AXBackend: WindowBackend {
         let start = info.kp_proc.p_starttime
         return Int64(start.tv_sec) * 1_000_000 + Int64(start.tv_usec)
     }
-    func role(of window: AXWindow) -> String? { window.role }
-    func isStandardWindow(_ window: AXWindow) -> Bool { window.isStandard }
-    func isResizable(_ window: AXWindow) -> Bool { window.isResizable }
-    func isTransientPopup(_ window: AXWindow) -> Bool { window.isTransientPopup }
-    func isMinimized(_ window: AXWindow) -> Bool { window.isMinimized }
-    func liveness(of window: AXWindow) -> WindowLiveness { window.liveness }
-    func frame(of window: AXWindow) -> CGRect? { window.frame }
-    func size(of window: AXWindow) -> CGSize? { window.size }
-    func setFrame(_ window: AXWindow, _ rect: CGRect) {
-        Quarantine.withoutWindowMoveAnimation(pid: window.pid) {
-            window.setFrame(rect)
-        }
+    func role(of window: AXWindow) -> String? { ask(window.pid, orElse: nil) { window.role } }
+    func isStandardWindow(_ window: AXWindow) -> Bool { ask(window.pid, orElse: false) { window.isStandard } }
+    func isResizable(_ window: AXWindow) -> Bool { ask(window.pid, orElse: false) { window.isResizable } }
+    func isTransientPopup(_ window: AXWindow) -> Bool { ask(window.pid, orElse: false) { window.isTransientPopup } }
+    func isMinimized(_ window: AXWindow) -> Bool? { ask(window.pid, orElse: nil) { window.isMinimized } }
+    func frame(of window: AXWindow) -> CGRect? {
+        busy.frame(of: window) ?? ask(window.pid, orElse: nil) { window.frame }
     }
-    func setPosition(_ window: AXWindow, _ point: CGPoint) {
-        Quarantine.withoutWindowMoveAnimation(pid: window.pid) {
-            window.setPosition(point)
-        }
-    }
+    func size(of window: AXWindow) -> CGSize? { ask(window.pid, orElse: nil) { window.size } }
+    func setFrame(_ window: AXWindow, _ rect: CGRect) { write([.resize(window, to: rect)]) }
+    func setPosition(_ window: AXWindow, _ point: CGPoint) { write([.move(window, to: point)]) }
     /// An app only answers after it has resized its window, so write to all apps
     /// at the same time.
     func write(_ writes: [FrameWrite]) {
-        let apps = Array(Dictionary(grouping: writes, by: \.pid).values)
+        let apps = Array(Dictionary(grouping: writes.filter { !busy.contains($0.pid) }, by: \.pid))
         DispatchQueue.concurrentPerform(iterations: apps.count) { i in
-            for write in apps[i] { apply(write) }
+            let (pid, writes) = apps[i]
+            Quarantine.withoutWindowMoveAnimation(pid: pid, evenIfBusy: !skipsBusyApps) {
+                for write in writes {
+                    let answered: Bool
+                    switch write {
+                    case .move(let window, let origin): answered = window.setPosition(origin)
+                    case .resize(let window, let frame): answered = window.setFrame(frame)
+                    }
+                    if !answered, skipsBusyApps { return }
+                }
+            }
+        }
+        markBusyApps()
+        for write in writes { busy.missed(write) }
+    }
+    func raise(_ window: AXWindow) {
+        ask(window.pid, orElse: ()) { window.raise() }
+        busy.missedRaise(window.pid)
+    }
+    func focus(_ window: AXWindow) {
+        if busy.contains(window.pid) { window.activateApp() } else { window.focus() }
+        markBusyApps()
+        busy.missedFocus(window.pid)
+    }
+    /// Closing doesn't have to be in order with other calls, so it never blocks.
+    func close(_ window: AXWindow) {
+        DispatchQueue.global().async {
+            AXTimeouts.unrecorded {
+                let deadline = Date(timeIntervalSinceNow: 10)
+                while Date() < deadline {
+                    if let list = ShojiCore.windowsOfApp(pid: window.pid, timeout: AXTimeouts.inBackground),
+                       AXTimeouts.patiently(window, in: list, { $0.close() }) { return }
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
+            }
         }
     }
-    func raise(_ window: AXWindow) { window.raise() }
-    func focus(_ window: AXWindow) { window.focus() }
-    func close(_ window: AXWindow) { window.close() }
-    func unminimize(_ window: AXWindow) { window.unminimize() }
+    func unminimize(_ window: AXWindow) {
+        ask(window.pid, orElse: ()) { window.unminimize() }
+        busy.missedUnminimize(window)
+    }
+
+    func survey(pids: [pid_t], windows: [AXWindow], done: @escaping (Survey) -> Void) {
+        let byApp = Dictionary(grouping: windows, by: \.pid)
+        let apps = Array(Set(pids).union(byApp.keys).subtracting(busy.pids))
+        var survey = Survey()
+        for window in windows { survey.liveness[window] = .unknown }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let lock = NSLock()
+            DispatchQueue.concurrentPerform(iterations: apps.count) { i in
+                AXTimeouts.unrecorded {
+                    let pid = apps[i]
+                    let list = ShojiCore.windowsOfApp(pid: pid, timeout: AXTimeouts.inBackground)
+                    lock.withLock { survey.windows[pid] = list }
+                    for window in byApp[pid] ?? [] {
+                        let (liveness, minimized, title) = AXTimeouts.patiently(window, in: list ?? []) {
+                            let liveness = $0.liveness
+                            return liveness == .alive ? (liveness, $0.isMinimized, $0.title) : (liveness, nil, nil)
+                        }
+                        if liveness == .unknown { return }
+                        lock.withLock {
+                            survey.liveness[window] = liveness
+                            survey.minimized[window] = minimized
+                            survey.titles[window] = title
+                        }
+                    }
+                }
+            }
+            DispatchQueue.main.async { [survey] in done(survey) }
+        }
+    }
+
+    // MARK: apps
+
     @discardableResult
     func hideApp(pid: pid_t) -> Bool {
         guard let app = NSRunningApplication(processIdentifier: pid),
@@ -161,9 +370,11 @@ final class AXBackend: WindowBackend {
     func frontmostPid() -> pid_t? {
         NSWorkspace.shared.frontmostApplication?.processIdentifier
     }
-    func windowsOfApp(pid: pid_t) -> [AXWindow]? { ShojiCore.windowsOfApp(pid: pid) }
-    func focusedWindow(pid: pid_t) -> AXWindow? { focusedWindowOfApp(pid: pid) }
-    func windowID(of window: AXWindow) -> UInt32? { Quarantine.windowID(of: window.element) }
+    func windowsOfApp(pid: pid_t) -> [AXWindow]? { ask(pid, orElse: nil) { ShojiCore.windowsOfApp(pid: pid) } }
+    func focusedWindow(pid: pid_t) -> AXWindow? { ask(pid, orElse: nil) { focusedWindowOfApp(pid: pid) } }
+    func windowID(of window: AXWindow) -> UInt32? {
+        ask(window.pid, orElse: nil) { Quarantine.windowID(of: window.element) }
+    }
     func isOSWindowAlive(id: UInt32) -> Bool {
         description(ofWindow: id).map { !$0.isEmpty } ?? true
     }

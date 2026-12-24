@@ -11,7 +11,7 @@ func runAXBench(trials: Int = 20, warmup: Int = 3) -> Int32 {
     }
     // NSWorkspace state and notifications require an NSApplication.
     NSApplication.shared.setActivationPolicy(.accessory)
-    AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 1.0)
+    AXTimeouts.set(1)
 
     struct Target {
         let app: NSRunningApplication
@@ -27,7 +27,7 @@ func runAXBench(trials: Int = 20, warmup: Int = 3) -> Int32 {
     where app.activationPolicy == .regular && !app.isHidden && app.processIdentifier != me {
         let pid = app.processIdentifier
         guard let windows = windowsOfApp(pid: pid),
-              let window = windows.first(where: { $0.isStandard && !$0.isMinimized }),
+              let window = windows.first(where: { $0.isStandard && $0.isMinimized == false }),
               let origin = window.position, let size = window.size else { continue }
         targets.append(Target(app: app, name: app.localizedName ?? "pid \(pid)",
                               window: window, origin: origin, size: size))

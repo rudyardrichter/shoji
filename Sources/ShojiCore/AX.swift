@@ -1,18 +1,63 @@
 import AppKit
 import ApplicationServices
 
+// MARK: - Timeouts
+
+/// The apps that didn't answer an AX call in time.
+enum AXTimeouts {
+    /// In seconds. Chrome takes about 20 ms to resize a window.
+    static let whileRunning: Float = 0.1
+    /// `restore` can't put a window back if its app doesn't answer.
+    static let atStartup: Float = 1
+    static let inBackground: Float = 1
+
+    /// On the system-wide element, this sets the timeout of every AX call in the
+    /// process, except calls to an element that has its own timeout.
+    static func set(_ seconds: Float) {
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), seconds)
+    }
+
+    private static let lock = NSLock()
+    private static var pids: Set<pid_t> = []
+    private static let unrecordedKey = "shoji.unrecorded"
+
+    /// Runs calls that the main thread doesn't wait for. A timeout in one doesn't
+    /// make the app busy.
+    static func unrecorded<T>(_ calls: () -> T) -> T {
+        Thread.current.threadDictionary[unrecordedKey] = true
+        defer { Thread.current.threadDictionary[unrecordedKey] = nil }
+        return calls()
+    }
+
+    @discardableResult
+    static func check(_ result: AXError, from element: AXUIElement) -> AXError {
+        guard result == .cannotComplete, Thread.current.threadDictionary[unrecordedKey] == nil else { return result }
+        var pid: pid_t = 0
+        if AXUIElementGetPid(element, &pid) == .success { lock.withLock { _ = pids.insert(pid) } }
+        return result
+    }
+
+    /// The apps since the last call.
+    static func take() -> Set<pid_t> {
+        lock.withLock {
+            defer { pids.removeAll() }
+            return pids
+        }
+    }
+}
+
 // MARK: - AXUIElement attribute reads
 
 extension AXUIElement {
     func attribute(_ name: String) -> CFTypeRef? {
         var value: CFTypeRef?
-        let err = AXUIElementCopyAttributeValue(self, name as CFString, &value)
+        let err = AXTimeouts.check(AXUIElementCopyAttributeValue(self, name as CFString, &value), from: self)
         return err == .success ? value : nil
     }
 
     func isSettable(_ name: String) -> Bool {
         var settable = DarwinBoolean(false)
-        AXUIElementIsAttributeSettable(self, name as CFString, &settable)
+        AXTimeouts.check(AXUIElementIsAttributeSettable(self, name as CFString, &settable), from: self)
         return settable.boolValue
     }
 }
@@ -31,8 +76,11 @@ struct AXWindow: Hashable {
         hasher.combine(CFHash(element))
     }
 
-    private func setAttribute(_ name: String, _ value: CFTypeRef) {
-        AXUIElementSetAttributeValue(element, name as CFString, value)
+    // The writes and actions return false if the app didn't answer.
+
+    private func setAttribute(_ name: String, _ value: CFTypeRef) -> Bool {
+        AXTimeouts.check(AXUIElementSetAttributeValue(element, name as CFString, value), from: element)
+            != .cannotComplete
     }
 
     // MARK: properties
@@ -41,15 +89,20 @@ struct AXWindow: Hashable {
     var role: String? { element.attribute(kAXRoleAttribute) as? String }
     var subrole: String? { element.attribute(kAXSubroleAttribute) as? String }
 
-    var isMinimized: Bool {
-        (element.attribute(kAXMinimizedAttribute) as? Bool) ?? false
+    /// nil if the app didn't answer.
+    var isMinimized: Bool? {
+        var value: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(element, kAXMinimizedAttribute as CFString, &value)
+        if AXTimeouts.check(result, from: element) == .cannotComplete { return nil }
+        return value as? Bool ?? false
     }
 
     /// A read from a busy app times out with kAXErrorCannotComplete, so
     /// `.unknown` doesn't mean the window is gone.
     var liveness: WindowLiveness {
         var value: CFTypeRef?
-        switch AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &value) {
+        let result = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &value)
+        switch AXTimeouts.check(result, from: element) {
         case .success: return .alive
         case .invalidUIElement: return .dead
         default: return .unknown
@@ -88,68 +141,85 @@ struct AXWindow: Hashable {
         return CGRect(origin: p, size: s)
     }
 
-    func setPosition(_ point: CGPoint) {
+    @discardableResult
+    func setPosition(_ point: CGPoint) -> Bool {
         var p = point
-        if let value = AXValueCreate(.cgPoint, &p) { setAttribute(kAXPositionAttribute, value) }
+        guard let value = AXValueCreate(.cgPoint, &p) else { return true }
+        return setAttribute(kAXPositionAttribute, value)
     }
 
-    func setSize(_ size: CGSize) {
+    @discardableResult
+    func setSize(_ size: CGSize) -> Bool {
         var s = size
-        if let value = AXValueCreate(.cgSize, &s) { setAttribute(kAXSizeAttribute, value) }
+        guard let value = AXValueCreate(.cgSize, &s) else { return true }
+        return setAttribute(kAXSizeAttribute, value)
     }
 
     /// A position write can be clamped by the current size, and vice versa.
-    func setFrame(_ rect: CGRect) {
-        setPosition(rect.origin)
-        setSize(rect.size)
-        setPosition(rect.origin)
+    func setFrame(_ rect: CGRect) -> Bool {
+        setPosition(rect.origin) && setSize(rect.size) && setPosition(rect.origin)
     }
 
     // MARK: actions
 
-    func raise() {
-        AXUIElementPerformAction(element, kAXRaiseAction as CFString)
+    @discardableResult
+    func raise() -> Bool {
+        AXTimeouts.check(AXUIElementPerformAction(element, kAXRaiseAction as CFString), from: element)
+            != .cannotComplete
     }
 
     /// Sets `AXFocused` too; many apps don't derive their focused window,
     /// which shoji reads back, from `AXMain`.
     func focus() {
-        setAttribute(kAXMainAttribute, kCFBooleanTrue)
-        setAttribute(kAXFocusedAttribute, kCFBooleanTrue)
-        raise()
-        if let app = NSRunningApplication(processIdentifier: pid) {
-            app.activate(options: [])
-        }
+        _ = setAttribute(kAXMainAttribute, kCFBooleanTrue) && setAttribute(kAXFocusedAttribute, kCFBooleanTrue)
+            && raise()
+        activateApp()
     }
 
-    func close() {
-        guard let button = element.attribute(kAXCloseButtonAttribute) else { return }
-        AXUIElementPerformAction(button as! AXUIElement, kAXPressAction as CFString)
+    func activateApp() {
+        NSRunningApplication(processIdentifier: pid)?.activate(options: [])
+    }
+
+    /// Returns false if the app didn't answer, and then it hasn't pressed the
+    /// button. A press can time out while the app asks to save a document.
+    func close() -> Bool {
+        var button: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(element, kAXCloseButtonAttribute as CFString, &button)
+        if let button { AXUIElementPerformAction(button as! AXUIElement, kAXPressAction as CFString) }
+        return result != .cannotComplete
     }
 
     func unminimize() {
-        setAttribute(kAXMinimizedAttribute, kCFBooleanFalse)
+        _ = setAttribute(kAXMinimizedAttribute, kCFBooleanFalse)
     }
 }
 
 // MARK: - Application-level helpers
 
-/// Overrides the process-wide AX timeout for calls to the app.
-private func appElement(for pid: pid_t) -> AXUIElement {
-    let element = AXUIElementCreateApplication(pid)
-    AXUIElementSetMessagingTimeout(element, 1.0)
-    return element
+extension AXTimeouts {
+    /// Makes calls to the window with `inBackground` as the timeout. It uses the
+    /// element in `list`, because a timeout set on `window.element` would also
+    /// apply to the main thread's calls.
+    static func patiently<T>(_ window: AXWindow, in list: [AXWindow], _ calls: (AXWindow) -> T) -> T {
+        guard let listed = list.first(where: { $0 == window }) else { return calls(window) }
+        AXUIElementSetMessagingTimeout(listed.element, inBackground)
+        // 0 means the process-wide timeout.
+        defer { AXUIElementSetMessagingTimeout(listed.element, 0) }
+        return calls(listed)
+    }
 }
 
 /// nil if the list couldn't be read (an AX error or a timeout). The caller
 /// must then keep the app's windows.
-func windowsOfApp(pid: pid_t) -> [AXWindow]? {
-    guard let list = appElement(for: pid).attribute(kAXWindowsAttribute) as? [AXUIElement] else { return nil }
+func windowsOfApp(pid: pid_t, timeout: Float? = nil) -> [AXWindow]? {
+    let app = AXUIElementCreateApplication(pid)
+    if let timeout { AXUIElementSetMessagingTimeout(app, timeout) }
+    guard let list = app.attribute(kAXWindowsAttribute) as? [AXUIElement] else { return nil }
     return list.map { AXWindow(element: $0, pid: pid) }
 }
 
 func focusedWindowOfApp(pid: pid_t) -> AXWindow? {
-    guard let ref = appElement(for: pid).attribute(kAXFocusedWindowAttribute),
+    guard let ref = AXUIElementCreateApplication(pid).attribute(kAXFocusedWindowAttribute),
           CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
     return AXWindow(element: ref as! AXUIElement, pid: pid)
 }
@@ -202,6 +272,7 @@ final class AppObserver: WindowObserver {
         self.pid = pid
         self.handler = handler
         self.appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, AXTimeouts.inBackground)
 
         var obs: AXObserver?
         let callback: AXObserverCallback = { _, element, notification, refcon in
@@ -231,11 +302,11 @@ final class AppObserver: WindowObserver {
     }
 
     func watch(window: AXWindow) -> Bool {
-        AXUIElementSetMessagingTimeout(window.element, 1.0)
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         // It stops at the first timeout, so a busy app only blocks once.
         return AppObserver.windowNotifications.allSatisfy {
-            AXObserverAddNotification(observer, window.element, $0 as CFString, refcon) != .cannotComplete
+            AXTimeouts.check(AXObserverAddNotification(observer, window.element, $0 as CFString, refcon),
+                             from: window.element) != .cannotComplete
         }
     }
 

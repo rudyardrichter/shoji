@@ -28,7 +28,7 @@ enum Quarantine {
     /// can't match a new element to a window that it already manages.
     static func windowID(of element: AXUIElement) -> UInt32? {
         var id: CGWindowID = 0
-        guard _AXUIElementGetWindow(element, &id) == .success, id != 0 else { return nil }
+        guard AXTimeouts.check(_AXUIElementGetWindow(element, &id), from: element) == .success, id != 0 else { return nil }
         return id
     }
 
@@ -37,13 +37,17 @@ enum Quarantine {
     /// other assistive clients set it.
     private static let enhancedUserInterface = "AXEnhancedUserInterface"
 
-    private static func isEnhancedUserInterfaceEnabled(app: AXUIElement) -> Bool {
-        app.attribute(enhancedUserInterface) as? Bool == true
+    /// nil if the app didn't answer.
+    private static func isEnhancedUserInterfaceEnabled(app: AXUIElement) -> Bool? {
+        var value: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(app, enhancedUserInterface as CFString, &value)
+        if AXTimeouts.check(result, from: app) == .cannotComplete { return nil }
+        return value as? Bool ?? false
     }
 
     private static func setEnhancedUserInterface(_ enabled: Bool, app: AXUIElement) {
-        AXUIElementSetAttributeValue(app, enhancedUserInterface as CFString,
-                                     enabled ? kCFBooleanTrue : kCFBooleanFalse)
+        AXTimeouts.check(AXUIElementSetAttributeValue(app, enhancedUserInterface as CFString,
+                                                      enabled ? kCFBooleanTrue : kCFBooleanFalse), from: app)
     }
 
     /// The attribute's value for each app, and when shoji read it. A read is a
@@ -57,14 +61,19 @@ enum Quarantine {
 
     /// Runs `body` with the attribute cleared for the app, then sets it
     /// again, so the frame changes in `body` aren't animated and assistive
-    /// clients still read true.
-    static func withoutWindowMoveAnimation(pid: pid_t, _ body: () -> Void) {
+    /// clients still read true. If the app doesn't answer, it only runs
+    /// `body` if `evenIfBusy` is true.
+    static func withoutWindowMoveAnimation(pid: pid_t, evenIfBusy: Bool, _ body: () -> Void) {
         let app = AXUIElementCreateApplication(pid)
         let wasEnabled: Bool
         if let cached = enhancedCacheLock.withLock({ enhancedCache[pid] }), Date().timeIntervalSince(cached.readAt) < enhancedCacheTTL {
             wasEnabled = cached.enabled
         } else {
-            wasEnabled = isEnhancedUserInterfaceEnabled(app: app)
+            guard let enabled = isEnhancedUserInterfaceEnabled(app: app) else {
+                if evenIfBusy { body() }
+                return
+            }
+            wasEnabled = enabled
             enhancedCacheLock.withLock { enhancedCache[pid] = (wasEnabled, Date()) }
         }
         guard wasEnabled else {

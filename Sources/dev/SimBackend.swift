@@ -181,12 +181,13 @@ final class SimBackend: WindowBackend {
     }
 
     /// When the frontmost app hides, macOS makes another visible app frontmost,
-    /// whatever workspace its windows are on.
+    /// whatever workspace its windows are on. It also does when any app hides
+    /// while the windows of the frontmost one don't show yet.
     private func promoteAfterHiding(_ pid: pid_t) {
-        guard activePid == pid else { return }
+        guard let active = activePid, active == pid || showing.contains(active) else { return }
         promotions += 1
         guard let next = order.first(where: {
-            windows[$0].map { !$0.hidden && !$0.minimized } ?? false
+            $0.pid != active && (windows[$0].map { !$0.hidden && !$0.minimized } ?? false)
         }) else {
             activePid = nil
             return

@@ -1775,6 +1775,63 @@ private func testUnhideOrder() {
                "late window: the sweep raises the split, got \(coveredTabs(sim, wm.currentWorkspace))")
     }
 
+    // The focused app is active before its window shows (Stardew Valley), and
+    // its workspace also has an app that doesn't hide.
+    for shownBySweep in [false, true] {
+        let (sim, wm, pump) = makeSim()
+        let steam = sim.addWindow(title: "Steam", appName: "Steam", frame: frame, refusesHide: true)
+        let game = sim.addWindow(title: "game", appName: "game", frame: frame)
+        for window in [steam, game] { wm.manage(window: window, focusIt: true); _ = pump() }
+        wm.handle(.layout(.tabbed)); _ = pump()
+        wm.handle(.workspace(.named("2"))); _ = pump()
+        // The terminal isn't frontmost when shoji leaves workspace 2.
+        let left = ["terminal", "browser"].map { sim.addWindow(title: $0, appName: $0, frame: frame) }
+        for window in left { wm.manage(window: window, focusIt: true); _ = pump() }
+        wm.sweep(); _ = pump()
+
+        sim.slowToShow = [game.pid]
+        sim.resetCounters()
+        heldHidesMustSettle = false
+        defer { heldHidesMustSettle = true }
+        wm.handle(.workspace(.named("1")))
+        deliverActivation(sim, wm)
+        if shownBySweep {
+            // The pump stops after 25 steps, and shoji looks 30 times.
+            for _ in 0..<3 { _ = pump() }
+            wm.sweep(); _ = pump()
+        }
+        expect(sim.frontmostPid() == game.pid && left.allSatisfy { !sim.windows[$0]!.hidden },
+               "game shows late: shoji doesn't hide the apps it left yet\n\(wm.debugSnapshot())")
+        sim.slowToShow = []
+        _ = pump()
+        if shownBySweep { wm.sweep(); _ = pump() }
+        expect(left.allSatisfy { sim.windows[$0]!.hidden } && wm.heldHidePidsForTests.isEmpty,
+               "game shows late: then shoji hides them\n\(wm.debugSnapshot())")
+        expect(sim.frontmostPid() == game.pid && wm.currentWorkspace.focusedWindow?.window == game,
+               "game shows late: it keeps the focus\n\(wm.debugSnapshot())")
+        expect(sim.focusCalls == 1, "game shows late: shoji requests focus once, got \(sim.focusCalls)")
+    }
+
+    // The frontmost app has windows on both workspaces, so shoji hides it to
+    // move them, and macOS then activates any other app still on screen.
+    do {
+        let (sim, wm, pump) = makeSim()
+        let both = sim.addWindow(title: "both 1", appName: "both", frame: frame)
+        let target = sim.addWindow(title: "target", appName: "target", frame: frame)
+        for window in [both, target] { wm.manage(window: window, focusIt: true); _ = pump() }
+        wm.handle(.workspace(.named("2"))); _ = pump()
+        let beside = sim.addWindow(title: "beside", appName: "beside", frame: frame)
+        wm.manage(window: beside, focusIt: true); _ = pump()
+        let front = sim.addWindow(title: "both 2", appName: "both", frame: frame, ownPid: both.pid)
+        wm.manage(window: front, focusIt: true); _ = pump()
+        expect(sim.frontmostPid() == both.pid, "app on both: staged\n\(wm.debugSnapshot())")
+        wm.handle(.workspace(.named("1")))
+        expect(sim.windows[beside]!.hidden, "app on both: the app beside it is hidden before it")
+        _ = pump()
+        expect(wm.currentWorkspace.name == "1" && sim.frontmostPid() == target.pid,
+               "app on both: the switch ends on the target\n\(wm.debugSnapshot())")
+    }
+
     // The focus is beside the tabs, so no app waits for the focused one. A
     // relayout runs before the windows show.
     do {
@@ -2907,11 +2964,12 @@ private func testParkingUntilHidden() {
 
         sim.resetCounters()
         wm.handle(.workspace(.named("1")))
+        deliverActivation(sim, wm)
         sim.refocusWithoutActivating(x)
         for event in sim.takePendingEvents() { wm.handleAX(event) }
         expect(sim.isAppHidden(pid: x.pid) && sim.windows[x]!.frame == homes[0],
                "leave, one hide complete: the window of the hidden app is in its position")
-        expect(!sim.isAppHidden(pid: z.pid) && wm.temporarilyParkedForTests == [y, z]
+        expect(wm.temporarilyParkedForTests == [y, z]
                 && sim.visibleMoves == sim.visibleExits,
                "leave, one hide complete: the windows of the other apps stay in the corner,"
                + " got \(sim.visibleMoves) move(s), \(sim.visibleExits) exit(s)")
@@ -3028,13 +3086,17 @@ private func testHeldHides() {
         for event in sim.takePendingEvents() { wm.handleAX(event) }
         expect(wm.currentWorkspace.name == "1" && sim.frontmostPid() == b.pid,
                "hold and report: staged; shoji followed, and the frontmost read is old")
-        expect(sim.hideAppCalls == 1,
-               "hold and report: shoji asks to hide the old app when the report names another app,"
+        expect(sim.hideAppCalls == 0,
+               "hold and report: shoji doesn't hide the old app before the new one is on screen,"
                + " got \(sim.hideAppCalls) request(s)")
+        heldHidesMustSettle = false
+        defer { heldHidesMustSettle = true }
+        _ = pump()
+        expect(sim.hideAppCalls == 1, "hold and report: then it does, got \(sim.hideAppCalls) request(s)")
         sim.asyncHides = false
         sim.settleRequests(includingDeferredHides: true)
         _ = pump()
-        expect(sim.isAppHidden(pid: b.pid) && sim.promotions == 0,
+        expect(sim.isAppHidden(pid: b.pid) && sim.promotions == 0 && wm.heldHidePidsForTests.isEmpty,
                "hold and report: the old app is hidden, with no promotion")
     }
 
@@ -5440,12 +5502,13 @@ private func testRandomWalks() {
                 if hung.isEmpty, wm.animatingForTests.isEmpty, sim.finderPid == nil || wm.currentWorkspace.focusedWindow != nil {
                     bad += wm.visibleWorkspacesForTests.flatMap { coveredTabs(sim, $0) }
                 }
-                // shoji keeps the frontmost app in `heldHides` until shoji's
-                // focus request completes. SimBackend always completes it
-                // unless the window is gone.
+                // SimBackend always completes shoji's focus request, unless the
+                // window is gone. A hung app can be in front with its windows
+                // off screen.
                 let held = wm.heldHidePidsForTests.subtracting(hung)
                 let asked = wm.currentWorkspace.focusedWindow?.window
-                if !held.isEmpty, asked.map({ sim.windows[$0] != nil }) ?? true {
+                let frontIsHung = sim.frontmostPid().map(hung.contains) ?? false
+                if !held.isEmpty, !frontIsHung, asked.map({ sim.windows[$0] != nil }) ?? true {
                     bad.append("shoji still holds the hide of pids \(held.sorted())")
                 }
                 // An app in `heldHides` isn't hidden yet. Its windows are in the corner, but
@@ -5600,7 +5663,15 @@ private func testRandomWalks() {
                 } else {
                     let (label, command) = commands[rng.next(commands.count)]
                     name = label
+                    // On every fifth seed, unhidden apps are active before their
+                    // windows show.
+                    let showsLate = seed % 5 == 1
+                    if showsLate { sim.slowToShow = Set(appPids) }
                     wm.handle(command)
+                    if showsLate {
+                        deliverActivation(sim, wm)
+                        sim.slowToShow = []
+                    }
                 }
                 trace.append(name)
                 clock = clock.addingTimeInterval(1)

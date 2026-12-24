@@ -1029,9 +1029,9 @@ final class WindowManager {
         return true
     }
 
-    /// Apps that shoji hides when another app becomes frontmost. Hiding the
-    /// frontmost app makes macOS activate another app. The value is true
-    /// after a sweep found the app frontmost.
+    /// Apps that shoji hides when another app is frontmost and on screen
+    /// (`hideWouldPromote`). The value is true after a sweep found the app
+    /// still here.
     private var heldHides: [pid_t: Bool] = [:]
     private var heldHideCheckScheduled = false
     var heldHidePidsForTests: Set<pid_t> { Set(heldHides.keys) }
@@ -1039,10 +1039,27 @@ final class WindowManager {
     /// return the previous app for a short time after.
     private var reportedActive: pid_t?
 
-    /// Whether hiding this app makes macOS pick the next frontmost app.
+    /// Whether hiding this app can make macOS pick the next frontmost app. That
+    /// happens when the app is frontmost, and also when any app hides before
+    /// the frontmost one is on screen.
     private func hideWouldPromote(_ pid: pid_t) -> Bool {
-        if focusRequest?.pid == pid { return true }
+        if focusRequest?.pid == pid || focusedAppIsOffScreen { return true }
         return backend.frontmostPid() == pid && (reportedActive ?? pid) == pid
+    }
+
+    /// True if macOS doesn't show the windows of an app that shoji hid, and the
+    /// app is frontmost or about to be. macOS can report an app active before it
+    /// shows them.
+    private var focusedAppIsOffScreen: Bool {
+        guard let front = reportedActive ?? backend.frontmostPid() else { return false }
+        // `retire` hides a frontmost app that also has windows here at once, so
+        // hide the others before it, or macOS activates one of them.
+        guard let pid = hasVisibleWindows(front) ? front : current.focusedWindow?.window.pid,
+              hiddenApps.contains(pid) || appearing.contains(pid) || lateToShow.contains(pid) else { return false }
+        // Its other windows can be on another macOS Space.
+        let shown = visibleWindows.filter { $0.window.pid == pid && !$0.minimized }
+            .compactMap(\.windowID).map { backend.isOSWindowOnScreen(id: $0) }
+        return !shown.isEmpty && shown.allSatisfy { $0 == false }
     }
 
     private func releaseHeldHides() {
@@ -1054,7 +1071,7 @@ final class WindowManager {
                 parkOffWorkspaceWindows(of: pid)
             } else if !hideWouldPromote(pid) {
                 heldHides[pid] = nil
-                debugLog("held hide: pid \(pid) is no longer frontmost; hiding it")
+                debugLog("held hide: another app than pid \(pid) is frontmost and on screen; hiding it")
                 requestHide(pid: pid)
             }
         }
@@ -1062,7 +1079,8 @@ final class WindowManager {
 
     private func settleHeldHides() {
         releaseHeldHides()
-        guard !heldHides.isEmpty, focusRequest == nil else { return }
+        // `raiseOnceShown` or the sweep releases them once the app shows.
+        guard !heldHides.isEmpty, focusRequest == nil, !focusedAppIsOffScreen else { return }
         debugLog("held hide: pids \(heldHides.keys.sorted()) are still frontmost; asking for focus")
         requestFocusOnCurrentWorkspace()
     }
@@ -1158,7 +1176,7 @@ final class WindowManager {
     private var appearing: Set<pid_t> = []
     private var appearanceCount = 0
     /// Apps whose windows weren't on screen when `raiseOnceShown` stopped. The
-    /// sweep raises again when they are.
+    /// sweep raises again when they are, and releases `heldHides`.
     private var lateToShow: Set<pid_t> = []
 
     /// macOS shows the app's windows later, in front of every app but the
@@ -1178,6 +1196,7 @@ final class WindowManager {
             guard let self, self.appearanceCount == appearance else { return }
             // A window on another macOS Space never shows, so stop after 0.3 s.
             let missing = self.appearing.filter { !self.hasShown($0) }
+            self.releaseHeldHides()
             // A busy app only shows its windows once it answers.
             if attempt < 30, missing.contains(where: { !self.backend.isBusy(pid: $0) }) {
                 self.raiseOnceShown(attempt: attempt + 1)
@@ -1826,19 +1845,22 @@ final class WindowManager {
         return strikes >= 3
     }
 
-    /// The first sweep that finds an app in `heldHides` frontmost requests
-    /// focus again. The second hides it, so keys don't go to parked windows.
+    /// The first sweep that finds an app still in `heldHides` requests focus
+    /// again if it's frontmost. The second hides it, so keys don't go to
+    /// parked windows.
     private func sweepHeldHides() {
         let held = heldHides.count
         releaseHeldHides()
         repaired("held hide released", count: held - heldHides.count)
         for (pid, seen) in heldHides where seen {
-            debugLog("sweep: pid \(pid) is still frontmost after two focus requests; hiding it")
+            debugLog("sweep: pid \(pid) is still in heldHides after a sweep; hiding it")
             heldHides[pid] = nil
             requestHide(pid: pid)
             repaired("held hide forced")
         }
-        if !heldHides.isEmpty, focusRequest == nil { repaired("focus asked again for a held hide") }
+        if !heldHides.isEmpty, focusRequest == nil, !focusedAppIsOffScreen {
+            repaired("focus asked again for a held hide")
+        }
         settleHeldHides()
         heldHides = heldHides.mapValues { _ in true }
         // An app that doesn't hide can be frontmost with all its windows parked.
@@ -1853,7 +1875,8 @@ final class WindowManager {
         }
     }
 
-    /// Hide the app, or hold the hide while it's frontmost (`heldHides`).
+    /// Hide the app, or hold the hide (`heldHides`) if macOS would then
+    /// activate another app.
     /// `focusChanged` drops a hidden app's events but not those of an app whose
     /// windows are only parked, so only park `standIn` and apps that don't hide.
     private func retire(pid: pid_t) {
@@ -1875,10 +1898,10 @@ final class WindowManager {
             heldHides[pid] = nil
             return
         }
-        // Don't hide the frontmost app (`heldHides`), unless it has windows on
+        // Don't hide an app that `hideWouldPromote`, unless it has windows on
         // the new workspace, which `applyLayout` moves while the app is hidden.
         if !hasVisibleWindows(pid), hideWouldPromote(pid) {
-            debugLog("retire: pid \(pid) is frontmost; holding its hide until another app is")
+            debugLog("retire: holding the hide of pid \(pid) until another app is frontmost and on screen")
             if heldHides[pid] == nil { heldHides[pid] = false }
             scheduleHeldHideCheck()
             return

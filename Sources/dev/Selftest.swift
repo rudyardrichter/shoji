@@ -3779,7 +3779,7 @@ private func testBusyApps() {
         expect(coveredTabs(sim, wm.currentWorkspace).isEmpty, "slow apps: the active tab's windows are in front")
     }
 
-    // The app's own focused window is a1 when it answers.
+    // The app's focused window is a1 when it answers.
     do {
         let (sim, wm, pump) = makeSim()
         let a1 = sim.addWindow(title: "a1", appName: "A", frame: frame)
@@ -5476,7 +5476,7 @@ private func testRandomWalks() {
             var nextTitle = 4
             var step = 0
 
-            // `invariantViolations` only checks shoji's own records. This checks that
+            // `invariantViolations` only checks shoji's records. This checks that
             // the simulated screen matches them, except for the windows of a hung
             // app, which can be anywhere until it answers.
             let corner = wm.parkPointForTests

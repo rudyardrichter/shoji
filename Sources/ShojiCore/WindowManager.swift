@@ -260,7 +260,7 @@ final class WindowManager {
         }
         if missed.focus, let here = current.focusedWindow?.window, here.pid == pid,
            backend.frontmostPid() == pid {
-            // The app's own focused window is from before the request.
+            // The app's focused window is from before the request.
             focusRetries[pid] = nil
             requestFocus(here)
         } else if let retry = focusRetries[pid], !retry.activated || reportedActive == pid {

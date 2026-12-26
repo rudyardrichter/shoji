@@ -55,6 +55,7 @@ a `mode` or `bar` block whole.
 
 ## Extensions
 
+- `LeftAlt` and `RightAlt` are modifiers for one Option key. `Mod1` is either.
 - `rename` edits a window's title in its title bar.
 - `title_format` accepts `{title}` and `{app}`, and `title_height` sets the
   bar height in points.

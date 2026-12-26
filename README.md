@@ -43,7 +43,8 @@ make install-cli    # link /usr/local/bin/shoji to the app
 shoji
 ```
 
-`$mod` is set to Option by default. `config.example` has the full set of
+`$mod` is set to Option by default. To keep the right Option key for typing
+symbols such as é and £, use `set $mod LeftAlt`. `config.example` has the full set of
 bindings. Without a config file, shoji uses a smaller built-in set.
 
 shoji requires macOS 13 or later, and Swift 5.9 to build. The app logs to

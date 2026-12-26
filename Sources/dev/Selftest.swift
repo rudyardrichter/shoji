@@ -255,7 +255,7 @@ private func testKeyTap() {
             _ = keys.handle(type: .flagsChanged, event: event)
         }
         if CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(tab), keyDown: true) == nil {
-            print("note: skipping the app-switcher tap checks (cannot build key events here)")
+            print("note: skipping the key tap checks (cannot build key events here)")
         } else {
             var (keys, phases) = makeTap()
             hold(keys, .maskCommand)
@@ -311,6 +311,32 @@ private func testKeyTap() {
             keys.suspended = true
             expect(press(keys, tab, .maskCommand), "tap: a suspended binding passes through")
             expect(phases() == [.opened], "tap: ...and then it does reach the Dock, got \(phases())")
+
+            let left: CGEventFlags = [.maskAlternate, .leftAlternate]
+            let right: CGEventFlags = [.maskAlternate, .rightAlternate]
+            func tap(_ config: String) -> HotkeyManager {
+                var parser = ConfigParser()
+                let (keys, _) = makeTap()
+                keys.bindings = parser.parse(contents: config).bindings
+                expect(parser.warnings.isEmpty, "tap: the Option bindings parse, got \(parser.warnings)")
+                return keys
+            }
+            keys = tap("set $mod LeftAlt\nbindsym $mod+a kill\nbindsym $mod+Shift+a reload")
+            expect(!press(keys, letterA, left), "tap: LeftAlt+a is consumed with the left Option key")
+            expect(!press(keys, letterA, left.union(.maskShift)), "tap: LeftAlt+Shift+a is consumed")
+            expect(press(keys, letterA, right), "tap: right Option+a types a symbol if only LeftAlt+a is bound")
+            expect(press(keys, letterA, right.union(.maskShift)), "tap: right Option+Shift+a types a symbol")
+            expect(press(keys, letterA, left.union(right)), "tap: LeftAlt+a isn't both Option keys")
+            expect(press(keys, letterA, []), "tap: LeftAlt+a isn't a plain a")
+
+            keys = tap("bindsym RightOption+a kill")
+            expect(!press(keys, letterA, right), "tap: RightOption+a is consumed with the right Option key")
+            expect(press(keys, letterA, left), "tap: RightOption+a isn't the left Option key")
+
+            keys = tap("bindsym Mod1+a kill")
+            for flags in [left, right, left.union(right), .maskAlternate] {
+                expect(!press(keys, letterA, flags), "tap: Mod1+a is consumed with any Option key, flags \(flags.rawValue)")
+            }
         }
     }
 }

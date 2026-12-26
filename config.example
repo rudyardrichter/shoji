@@ -1,6 +1,8 @@
 # shoji config, in i3 syntax. Copy to ~/.config/shoji/config
 #
 # Modifiers: Mod1 = alt/option, Mod4 = cmd (plain names cmd/alt/ctrl/shift work too).
+# LeftAlt and RightAlt are only that Option key. With `set $mod LeftAlt`, the
+# right Option key still types symbols such as é and £.
 # Option is the default because a bound cmd shortcut, such as cmd+q, never
 # reaches the app.
 

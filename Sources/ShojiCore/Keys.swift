@@ -1,17 +1,33 @@
 import AppKit
 import Carbon.HIToolbox
+import IOKit.hidsystem
 
 // MARK: - Key combos
+
+extension CGEventFlags {
+    /// macOS sets one or both of these with `maskAlternate`, for the Option keys
+    /// that are down.
+    static let leftAlternate = CGEventFlags(rawValue: UInt64(NX_DEVICELALTKEYMASK))
+    static let rightAlternate = CGEventFlags(rawValue: UInt64(NX_DEVICERALTKEYMASK))
+}
 
 struct KeyCombo: Hashable {
     let keyCode: CGKeyCode
     /// The flags after `normalize(_:)`.
     let modifiers: UInt64
 
-    static let relevantFlags: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
+    static let relevantFlags: CGEventFlags = [
+        .maskCommand, .maskAlternate, .maskControl, .maskShift, .leftAlternate, .rightAlternate,
+    ]
 
     static func normalize(_ flags: CGEventFlags) -> UInt64 {
         flags.intersection(relevantFlags).rawValue
+    }
+
+    /// The combo that a binding for either Option key has.
+    var withEitherOption: KeyCombo {
+        let sides: CGEventFlags = [.leftAlternate, .rightAlternate]
+        return KeyCombo(keyCode: keyCode, modifiers: modifiers & ~sides.rawValue)
     }
 }
 
@@ -19,6 +35,8 @@ func modifierFlag(for name: String) -> CGEventFlags? {
     switch name.lowercased() {
     case "mod4", "cmd", "command", "super": return .maskCommand
     case "mod1", "alt", "option", "opt": return .maskAlternate
+    case "leftalt", "leftoption", "leftopt": return [.maskAlternate, .leftAlternate]
+    case "rightalt", "rightoption", "rightopt": return [.maskAlternate, .rightAlternate]
     case "control", "ctrl": return .maskControl
     case "shift": return .maskShift
     default: return nil
@@ -176,7 +194,8 @@ final class HotkeyManager {
             keyCode: CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)),
             modifiers: KeyCombo.normalize(event.flags)
         )
-        let bound = bindings[combo]
+        let bindings = self.bindings
+        let bound = bindings[combo] ?? bindings[combo.withEitherOption]
         guard let command = bound, !suspended else {
             if let bound { debugLog("tap: '\(bound)' ignored; bindings suspended") }
             trackAppSwitcher(keyCode: combo.keyCode, flags: event.flags)

@@ -273,7 +273,14 @@ final class WindowManager {
         // Now and not in a scheduled relayout, because the backend waits longer
         // for a slow app during this call.
         if missed.raise || missed.focus { lastRaised.removeAll() }
+        if !isMouseDown() { adoptDroppedFloats() }
+        for node in windows(of: pid).compactMap({ nodes[$0] }) where node.parent == nil && !node.wasDragged {
+            if let ws = workspace(of: node) {
+                moveFloating(node, to: output(of: ws))
+            }
+        }
         applyLayout()
+        checkSizes(windows(of: pid).compactMap { nodes[$0] }.filter(canCheckSize))
         // `raiseOnceShown` didn't wait for it while it was busy.
         if lateToShow.remove(pid) != nil {
             appearing.insert(pid)
@@ -454,6 +461,7 @@ final class WindowManager {
         let title = backend.title(of: window)
         guard let minimized = backend.isMinimized(window), !backend.isBusy(pid: window.pid) else { return nil }
         let node = WindowNode(window: window)
+        if outputs.count == 1 { node.displayID = outputs[0].id }
         node.windowID = windowID
         if let id = windowID { nodesByWindowID[id] = node }
         node.lastKnownTitle = title ?? ""
@@ -851,7 +859,11 @@ final class WindowManager {
         case .windowMovedOrResized(let window):
             guard let node = nodes[window], let ws = workspace(of: node), isVisible(ws) else { return }
             if hiddenWindows.contains(window) { return }
-            if node.parent != nil {
+            if node.parent == nil {
+                guard outputs.count > 1, isMouseDown() else { return }
+                node.wasDragged = true
+                scheduleSnapbackAfterDrag()
+            } else {
                 // Apps adjust their frames after we set them, so only snap a
                 // window back after a mouse drag moves it.
                 guard isMouseDown() else { return }
@@ -862,6 +874,7 @@ final class WindowManager {
                    backend.frame(of: window).map({ assigned.differs(from: $0, tolerance: 2) })
                        ?? backend.isBusy(pid: window.pid) {
                     assignedFrames[window] = nil
+                    node.displayID = nil
                     scheduleSnapbackAfterDrag()
                 }
             }
@@ -1129,6 +1142,7 @@ final class WindowManager {
             temporarilyParked[window] = nil
             backend.setPosition(window, frame.origin)
         }
+        scheduleSizeCheck()
     }
 
     /// True from a workspace switch until macOS reports the focused window's app
@@ -1606,6 +1620,7 @@ final class WindowManager {
         // `hideResistant` is kept; sleep doesn't change which apps don't hide.
         lastRaised.removeAll()
         assignedFrames.removeAll()
+        for node in nodes.values { node.displayID = nil }
         motions.removeAll()
         invalidStrikes.removeAll()
         refreshScreensIfChanged()
@@ -2006,8 +2021,26 @@ final class WindowManager {
             if self.isMouseDown() {
                 self.scheduleSnapbackAfterDrag()
             } else {
+                self.adoptDroppedFloats()
                 self.applyLayout()
             }
+        }
+    }
+
+    /// i3: a floating window dropped on another display joins the workspace there.
+    private func adoptDroppedFloats() {
+        for node in nodes.values where node.wasDragged {
+            let frame = backend.frame(of: node.window)
+            // `appAnswered` calls this again.
+            if frame == nil, backend.isBusy(pid: node.window.pid) { continue }
+            node.wasDragged = false
+            guard node.parent == nil, let old = workspace(of: node), isVisible(old), old.fullscreen !== node,
+                  let output = frame.flatMap(output(at:)), output.visible !== old else { continue }
+            let hadFocus = old === current && old.focusedWindow === node
+            old.remove(node)
+            output.visible.floating.append(node)
+            debugLog("drag: \(describe(node)) dropped on \(output.name)")
+            if hadFocus { focus(node: node) }
         }
     }
 
@@ -2078,6 +2111,10 @@ final class WindowManager {
             if assignedFrames[window] != rect {
                 // A window in motion is at its last step, not at its target.
                 let previous = motions.removeValue(forKey: window)?.shown ?? assignedFrames[window]
+                if let node = nodes[window], let display = output(at: rect)?.id, node.displayID != display {
+                    node.displayID = display
+                    node.sizeChecks = 0
+                }
                 if let previous, !wasHidden, animates(window, from: previous, to: rect, fullscreen: fullscreen) {
                     motions[window] = Motion(from: previous, to: rect, start: now(), shown: previous)
                 } else {
@@ -2087,6 +2124,7 @@ final class WindowManager {
             }
         }
         backend.write(writes)
+        scheduleSizeCheck()
         lastTiled = Set(result.frames.map(\.0)).subtracting(fullscreen)
         updateFrameClock()
 
@@ -2112,6 +2150,50 @@ final class WindowManager {
             reportedWorkspaceName = current.name
             onWorkspaceChange(current.name)
         }
+    }
+
+    private var sizeCheckScheduled = false
+    /// Until an app learns that its window is on another display (13 to 26 ms on
+    /// macOS 15), it can cut a new size down to fit the old one. An app can also
+    /// round a size, so shoji stops after these.
+    private static let sizeCheckDelays = [0.02, 0.05, 0.1, 0.2]
+
+    /// `appAnswered` checks the windows of a busy app, and `restoreParkedWindows`
+    /// calls this for the ones it moves back.
+    private func canCheckSize(_ node: WindowNode) -> Bool {
+        node.sizeChecks != nil && temporarilyParked[node.window] == nil && !backend.isBusy(pid: node.window.pid)
+    }
+
+    private func scheduleSizeCheck() {
+        guard !sizeCheckScheduled,
+              let checks = nodes.values.filter(canCheckSize).compactMap(\.sizeChecks).min() else { return }
+        sizeCheckScheduled = true
+        scheduleAfter(Self.sizeCheckDelays[checks]) { [weak self] in
+            guard let self else { return }
+            self.sizeCheckScheduled = false
+            self.checkSizes(self.nodes.values.filter(self.canCheckSize))
+            self.scheduleSizeCheck()
+        }
+    }
+
+    /// Sets the size again for each window that doesn't have it.
+    private func checkSizes(_ unchecked: [WindowNode]) {
+        var writes: [FrameWrite] = []
+        for node in unchecked {
+            guard let checks = node.sizeChecks, let target = assignedFrames[node.window], motions[node.window] == nil else {
+                node.sizeChecks = nil
+                continue
+            }
+            let frame = backend.frame(of: node.window)
+            if frame == nil, backend.isBusy(pid: node.window.pid) { continue }
+            if let frame, frame.differs(from: target, tolerance: 1) {
+                writes.append(.resize(node.window, to: target))
+                node.sizeChecks = checks + 1 < Self.sizeCheckDelays.count ? checks + 1 : nil
+            } else {
+                node.sizeChecks = nil
+            }
+        }
+        backend.write(writes)
     }
 
     /// Call it when a window may have come to the front without shoji.
@@ -2168,6 +2250,7 @@ final class WindowManager {
             guard let frame = temporarilyParked[window] ?? backend.frame(of: window) else { return }
             node.stashedFrame = frame
         }
+        nodes[window]?.displayID = knownScreens.first { $0.full.contains(parkCorner) }?.id
         temporarilyParked[window] = nil
         backend.setPosition(window, parkCorner)
     }
@@ -2195,9 +2278,8 @@ final class WindowManager {
     /// another on the same display.
     private func animates(_ window: AXWindow, from: CGRect, to: CGRect,
                           fullscreen: Set<AXWindow>) -> Bool {
-        func center(_ rect: CGRect) -> CGPoint { CGPoint(x: rect.midX, y: rect.midY) }
-        return config.animationDuration > 0 && lastTiled.contains(window) && !fullscreen.contains(window)
-            && outputs.contains { $0.frame.contains(center(from)) && $0.frame.contains(center(to)) }
+        config.animationDuration > 0 && lastTiled.contains(window) && !fullscreen.contains(window)
+            && output(at: from).map { $0 === output(at: to) } ?? false
     }
 
     /// One step of each motion, at the fraction of `animationDuration` since it
@@ -2319,7 +2401,12 @@ final class WindowManager {
         func aside(_ frame: CGRect) -> CGFloat {
             direction.isHorizontal ? abs(frame.midY - from.midY) : abs(frame.midX - from.midX)
         }
-        return outputs.filter { $0 !== focusedOutput && ahead($0.frame) > 0 }
+        // i3: a display above isn't also to the right, wherever its center is.
+        func isAligned(_ frame: CGRect) -> Bool {
+            direction.isHorizontal ? frame.minY < from.maxY && from.minY < frame.maxY
+                : frame.minX < from.maxX && from.minX < frame.maxX
+        }
+        return outputs.filter { $0 !== focusedOutput && ahead($0.frame) > 0 && isAligned($0.frame) }
             .min { (ahead($0.frame), aside($0.frame)) < (ahead($1.frame), aside($1.frame)) }
     }
 
@@ -2354,6 +2441,48 @@ final class WindowManager {
         }
     }
 
+    private func setOutput(of workspace: Workspace, to output: Output) {
+        let old = workspace.output
+        workspace.output = output
+        guard old !== output else { return }
+        for node in workspace.floating { moveFloating(node, to: output, from: old) }
+    }
+
+    /// Moves a floating window to the same place on another display, whether its
+    /// frame is on screen or saved. `appAnswered` moves the window of a busy app.
+    private func moveFloating(_ node: WindowNode, to output: Output, from old: Output? = nil) {
+        func placed(_ frame: CGRect) -> CGRect { self.placed(frame, on: output, from: old) }
+        let window = node.window
+        let isParked = node.stashedFrame != nil || temporarilyParked[window] != nil
+        node.stashedFrame = node.stashedFrame.map(placed)
+        temporarilyParked[window] = temporarilyParked[window].map(placed)
+        if let frame = node.preFullscreenFrame {
+            node.preFullscreenFrame = placed(frame)
+            return
+        }
+        guard !isParked, let frame = backend.frame(of: window), placed(frame) != frame else { return }
+        backend.setFrame(window, placed(frame))
+    }
+
+    /// The frame at the same place on `output`, made to fit, if its center is on
+    /// another display. `old` is for a frame on a display that is gone, whose
+    /// coordinates `output` can have now.
+    private func placed(_ frame: CGRect, on output: Output, from old: Output? = nil) -> CGRect {
+        guard let source = self.output(at: frame) ?? old else { return frame }
+        let isOldGone = old.map { old in !outputs.contains { $0 === old } } ?? false
+        guard source !== output || isOldGone else { return frame }
+        let (from, to) = (source.frame, output.frame)
+        let size = CGSize(width: min(frame.width, to.width), height: min(frame.height, to.height))
+        let x = to.minX + (frame.midX - from.minX) / from.width * to.width - size.width / 2
+        let y = to.minY + (frame.midY - from.minY) / from.height * to.height - size.height / 2
+        return CGRect(x: min(max(x, to.minX), to.maxX - size.width).rounded(),
+                      y: min(max(y, to.minY), to.maxY - size.height).rounded(),
+                      width: size.width, height: size.height)
+    }
+
+    /// The display that has the center of the frame.
+    private func output(at frame: CGRect) -> Output? { outputs.first { $0.frame.contains(frame.center) } }
+
     /// Put `target` on `output`, and pass `extra` to `retireOrPark` too.
     /// `retireOrPark` hides or parks the apps whose windows leave or arrive,
     /// and `applyLayout` unhides the hidden ones once their frames are set, so
@@ -2364,7 +2493,7 @@ final class WindowManager {
         let old = output.visible
         if old !== target {
             output.visible = target
-            target.output = output
+            setOutput(of: target, to: output)
             // Park the windows in front last, so the ones behind aren't seen.
             parkUntilHidden(backToFront(old))
             pids.formUnion(old.allWindows.map { $0.window.pid })
@@ -2484,7 +2613,9 @@ final class WindowManager {
         for output in gone {
             log("output \(output.name) disconnected: its workspaces move to \(survivor.name)")
             let shown = output.visible
-            for ws in workspaces where ws.output === output { ws.output = survivor }
+            for ws in workspaces where ws.output === output { setOutput(of: ws, to: survivor) }
+            // This saves the frame of a floating window before the hide.
+            parkUntilHidden(backToFront(shown))
             for node in shown.allWindows { hiddenWindows.insert(node.window) }
             for pid in Set(shown.allWindows.map { $0.window.pid }) { retireOrPark(pid: pid, leaving: nil) }
             if shown.isEmpty { workspaces.removeAll { $0 === shown } }
@@ -2501,6 +2632,7 @@ final class WindowManager {
         // The frames, and the corner the hidden windows are in, were set for the
         // old displays.
         assignedFrames.removeAll()
+        for node in nodes.values { node.displayID = nil }
         motions.removeAll()
         lastRaised.removeAll()
         for window in hiddenWindows where !backend.isAppHidden(pid: window.pid) {
@@ -2514,7 +2646,7 @@ final class WindowManager {
     private func populate(_ output: Output) {
         let assigned = workspaces.filter { $0.output !== output && assignedOutput(for: $0.name) === output }
         let shown = assigned.filter { ws in outputs.contains { $0.visible === ws } }
-        for ws in assigned where !shown.contains(where: { $0 === ws }) { ws.output = output }
+        for ws in assigned where !shown.contains(where: { $0 === ws }) { setOutput(of: ws, to: output) }
         for ws in shown {
             guard let source = ws.output else { continue }
             source.visible = workspaces.first { $0.output === source && $0 !== ws } ?? makeWorkspace(on: source)
@@ -2607,15 +2739,16 @@ final class WindowManager {
         log("workspace: \(target.name)")
     }
 
-    private func moveFocused(to destination: Workspace) {
-        guard let node = current.focusedWindow, destination !== current else { return }
-
-        let wasTiled = node.parent != nil
-        let floatingFrame = wasTiled || !isVisible(destination) ? nil : backend.frame(of: node.window)
-        if !wasTiled, isVisible(destination), floatingFrame == nil {
-            debugLog("move: NO-OP; can't read the frame of \(describe(node))")
+    /// If the destination is on screen and `takingFocus` is false, focus stays on
+    /// this workspace, as in i3, unless the move leaves it empty.
+    private func moveFocused(to destination: Workspace, takingFocus: Bool = false) {
+        guard let node = current.focusedWindow, destination !== current, !unmanageIfDead(node) else {
+            // `resolve` can have made it for this move.
+            if destination.isEmpty, !isVisible(destination) { workspaces.removeAll { $0 === destination } }
             return
         }
+
+        let wasTiled = node.parent != nil
         current.remove(node)
         if wasTiled {
             insertIntoTree(node, workspace: destination)
@@ -2628,17 +2761,16 @@ final class WindowManager {
         destination.recordFocus(node)
 
         if isVisible(destination) {
-            if let frame = floatingFrame {
-                let from = focusedOutput.frame, to = output(of: destination).frame
-                backend.setFrame(node.window, frame.offsetBy(dx: to.minX - from.minX, dy: to.minY - from.minY))
-            }
             cancelMotion(node.window)
             assignedFrames[node.window] = nil
         } else {
             park(node.window)
             expectedFallout.insert(node.window.pid)
         }
-        if let next = current.focusedWindow {
+        if !wasTiled { moveFloating(node, to: output(of: destination)) }
+        if isVisible(destination), takingFocus || current.isEmpty {
+            focus(node: node)
+        } else if let next = current.focusedWindow {
             focus(node: next)
         } else {
             requestFallbackFocus()
@@ -2758,7 +2890,7 @@ final class WindowManager {
         }
         // i3: at the workspace edge, move to the display in that direction.
         if let output = neighborOutput(direction) {
-            moveFocused(to: output.visible)
+            moveFocused(to: output.visible, takingFocus: true)
             return
         }
         let root = current.root

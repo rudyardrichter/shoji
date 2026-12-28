@@ -31,6 +31,9 @@ final class SimBackend: WindowBackend {
         /// its focused window as soon as it opens.
         var popup = false
         var id: UInt32 = 0
+        /// The display that the app has the window on. The app learns of a move to
+        /// another display later.
+        var knownDisplay: CGRect?
     }
 
     private(set) var windows: [AXWindow: SimWindow] = [:]
@@ -64,6 +67,7 @@ final class SimBackend: WindowBackend {
         case register(pid_t, (WindowObserver?) -> Void)
         case survey(Survey, (Survey) -> Void)
         case close(AXWindow)
+        case learnDisplay(AXWindow)
     }
     private var requests: [Request] = []
 
@@ -122,6 +126,9 @@ final class SimBackend: WindowBackend {
                 close(window)
             case .survey(let survey, let done):
                 done(survey)
+            case .learnDisplay(let window):
+                let shown = windows[window].flatMap { display(of: $0.frame) }
+                windows[window]?.knownDisplay = shown
             case .rekey(let window):
                 guard windows[window] != nil else { continue }
                 focusedByPid[window.pid] = window
@@ -252,7 +259,7 @@ final class SimBackend: WindowBackend {
                                     resizable: resizable, heightGrid: heightGrid,
                                     refusesHide: refusesHide, raiseFocuses: raiseFocuses,
                                     declinesFocus: declinesFocus, popup: popup,
-                                    id: nextWindowID)
+                                    id: nextWindowID, knownDisplay: display(of: frame))
         // A hidden app's new window is hidden too.
         if order.contains(where: { $0.pid == pid }), order.allSatisfy({ $0.pid != pid || windows[$0]?.hidden == true }) {
             windows[window]?.hidden = true
@@ -353,7 +360,30 @@ final class SimBackend: WindowBackend {
         guard let sim = windows[window], sim.frame != frame else { return }
         if !sim.hidden { countVisibleMove(to: frame) }
         windows[window]?.frame = frame
+        if display(of: frame) != sim.knownDisplay { requests.append(.learnDisplay(window)) }
         pending.append(.windowMovedOrResized(window))
+    }
+
+    /// The display with the largest part of the frame.
+    private func display(of frame: CGRect) -> CGRect? {
+        func area(_ display: CGRect) -> CGFloat {
+            let part = display.intersection(frame)
+            return part.isNull ? 0 : part.width * part.height
+        }
+        return displays.filter { area($0) > 0 }.max { area($0) < area($1) }
+    }
+
+    /// An app can cut a size down to fit the display it has the window on. Here it
+    /// always limits the width.
+    private func limited(_ rect: CGRect, for sim: SimWindow) -> CGRect {
+        guard let known = sim.knownDisplay, display(of: rect) != known else { return rect }
+        return CGRect(origin: rect.origin, size: CGSize(width: min(rect.width, known.width), height: rect.height))
+    }
+
+    /// The user drags the window. The test sets `isMouseDown`.
+    func drag(_ window: AXWindow, to origin: CGPoint) {
+        guard let sim = windows[window] else { return }
+        move(window, to: CGRect(origin: origin, size: sim.frame.size))
     }
 
     // MARK: busy apps
@@ -470,7 +500,7 @@ final class SimBackend: WindowBackend {
         }
         setFrameCalls += 1
         guard let sim = windows[window] else { return }
-        move(window, to: rounded(rect, for: sim))
+        move(window, to: rounded(limited(rect, for: sim), for: sim))
     }
 
     func setPosition(_ window: AXWindow, _ point: CGPoint) {

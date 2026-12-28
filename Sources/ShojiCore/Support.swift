@@ -49,6 +49,8 @@ extension CGRect {
         abs(minX - other.minX) > tolerance || abs(minY - other.minY) > tolerance
             || abs(width - other.width) > tolerance || abs(height - other.height) > tolerance
     }
+
+    var center: CGPoint { CGPoint(x: midX, y: midY) }
 }
 
 /// `frame` is the usable area (no menu bar, no Dock) in AX coordinates;

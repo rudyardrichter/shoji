@@ -72,6 +72,15 @@ final class WindowNode: Node {
     var preFullscreenFrame: CGRect?
     /// Cached minimize state, maintained from AX notifications.
     var minimized = false
+    /// The display that shoji last put the window on as a tile or parked it on;
+    /// nil if something else can have moved it.
+    var displayID: UInt32?
+    /// How often shoji has checked the size since the window changed display;
+    /// nil if it doesn't have to.
+    var sizeChecks: Int?
+    /// For floating windows: whether it moved while the mouse button was down,
+    /// until shoji has looked where the user dropped it.
+    var wasDragged = false
 
     init(window: AXWindow) {
         self.window = window

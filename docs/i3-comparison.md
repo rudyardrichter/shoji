@@ -32,6 +32,7 @@ a `mode` or `bar` block whole.
 | --- | --- |
 | `resize` | i3's syntax and defaults. A tiled window keeps at least 100 points along the resize axis. |
 | `workspace N output …` | The workspace is matched by its whole name. At startup, a workspace from the saved session goes back to its saved display, whatever the config assigns. |
+| `move container to …` | As in i3, focus doesn't follow a window to another display, except when it was the last one on its workspace. |
 | `layout toggle` | Every form is `layout toggle split`. |
 | `fullscreen`, `floating` | Every form toggles, `enable` and `disable` included. |
 | `kill` | Closes the focused window, not a container. |

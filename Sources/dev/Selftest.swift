@@ -16,6 +16,7 @@ let selfTestSubjects: [(name: String, test: () -> Void)] = [
     ("wake", testWakeAndEviction),
     ("floating", testFloatingRulesAndRaises),
     ("displays", testDisplays),
+    ("display-moves", testMovesBetweenDisplays),
     ("sweep", testSweepEviction),
     ("focus", testWorkspaceFocus),
     ("unhide-order", testUnhideOrder),
@@ -80,6 +81,9 @@ private let mainScreen = ScreenInfo(id: 1, name: "Main", frame: CGRect(x: 0, y: 
                                     full: CGRect(x: 0, y: 0, width: 1440, height: 900))
 private let sideScreen = ScreenInfo(id: 2, name: "Side", frame: CGRect(x: 1440, y: 0, width: 1920, height: 1080),
                                     full: CGRect(x: 1440, y: 0, width: 1920, height: 1080))
+/// Above Main, with its center to the right of Main's.
+private let aboveScreen = ScreenInfo(id: 3, name: "Above", frame: CGRect(x: -400, y: -1415, width: 2560, height: 1415),
+                                     full: CGRect(x: -400, y: -1440, width: 2560, height: 1440))
 /// A manager whose events and queued work wait for the returned pump.
 private func pumpedManager(on sim: SimBackend, config: Config, screens: [ScreenInfo],
                            appliesDeferredHides: Bool = false) -> (WindowManager, () -> Int) {
@@ -1130,10 +1134,11 @@ private func testDisplays() {
         wm.handle(.focus(.up)); _ = pump()
         expect(wm.focusedOutputForTests.name == "Main", "focus up at the edge: no display above, stays")
         wm.handle(.move(.right)); _ = pump()
-        expect(wm.visibleWorkspacesForTests[1].allWindows.count == 2 && wm.currentWorkspace.isEmpty,
+        expect(wm.visibleWorkspacesForTests[1].allWindows.count == 2 && wm.visibleWorkspacesForTests[0].isEmpty,
                "move right at the edge sends a to Side")
         expect(inside(sim.windows[a]!.frame, sideScreen.frame), "move right at the edge: a re-tiles on Side")
-        expect(sim.activePid == -1, "move right at the edge: Main is empty, Finder stands in")
+        expect(wm.focusedOutputForTests.name == "Side" && sim.activePid == a.pid,
+               "move right at the edge: focus goes with a, got pid \(sim.activePid ?? 0)")
     }
 
     do {
@@ -1330,6 +1335,264 @@ private func testDisplays() {
                "click across displays: focus follows to Side")
         expect(sim.hideAppCalls == 0 && !sim.windows[a]!.hidden, "click across displays: nothing hidden")
         expect(wm.visibleWorkspacesForTests.map(\.name) == ["1", "2"], "click across displays: no switch")
+    }
+}
+
+private func testMovesBetweenDisplays() {
+    func add(_ sim: SimBackend, _ wm: WindowManager, _ title: String, ownPid: pid_t? = nil) -> AXWindow {
+        let window = sim.addWindow(title: title, appName: title.uppercased(),
+                                   frame: CGRect(x: 0, y: 40, width: 600, height: 500), ownPid: ownPid)
+        wm.manage(window: window, focusIt: true)
+        return window
+    }
+
+    // Until an app learns of the move, it cuts the size down to the old display's.
+    let sizeCases: [(String, [Command], ScreenInfo)] = [
+        ("move up", [.move(.up)], aboveScreen),
+        ("move to output", [.moveToOutput(.direction(.up))], aboveScreen),
+        ("move to workspace", [.moveToWorkspace(.named("1"))], aboveScreen),
+        ("move workspace", [.moveWorkspaceToOutput(.direction(.up))], aboveScreen),
+        ("move up and back", [.move(.up), .move(.down)], mainScreen),
+    ]
+    for (name, commands, destination) in sizeCases {
+        let (sim, wm, pump) = makeSim(screens: [mainScreen, aboveScreen])
+        wm.handle(.focusOutput(.named("Main"))); _ = pump()
+        let a = add(sim, wm, "a"); _ = pump()
+        expect(sim.windows[a]!.frame == mainScreen.frame, "\(name): a fills Main, got \(sim.windows[a]!.frame)")
+        for command in commands { wm.handle(command); _ = pump() }
+        expect(sim.windows[a]!.frame == destination.frame,
+               "\(name): a fills \(destination.name), got \(sim.windows[a]!.frame)")
+        expect(wm.focusedOutputForTests.name == destination.name && sim.activePid == a.pid,
+               "\(name): a keeps the focus, got pid \(sim.activePid ?? 0) on \(wm.focusedOutputForTests.name)")
+    }
+
+    // A terminal rounds its height, so its size is never the one shoji set.
+    do {
+        let (sim, wm, pump) = makeSim(screens: [mainScreen, aboveScreen])
+        wm.handle(.focusOutput(.named("Main"))); _ = pump()
+        let a = sim.addWindow(title: "a", appName: "A", frame: CGRect(x: 0, y: 40, width: 600, height: 500), heightGrid: 17)
+        wm.manage(window: a, focusIt: true); _ = pump()
+        sim.resetCounters()
+        wm.handle(.move(.up)); _ = pump()
+        expect(sim.windows[a]!.frame.width == aboveScreen.frame.width, "grid: a gets the full width")
+        expect(sim.setFrameCalls <= 5, "grid: shoji stops setting the size, got \(sim.setFrameCalls) writes")
+        sim.resetCounters()
+        wm.handle(.layout(.tabbed)); wm.handle(.layout(.splitH)); _ = pump()
+        expect(sim.setFrameCalls == 0, "grid: later layouts don't set it again, got \(sim.setFrameCalls)")
+    }
+
+    // The app is busy during the move and answers later.
+    do {
+        let (sim, wm, pump) = makeSim(screens: [mainScreen, aboveScreen])
+        wm.handle(.focusOutput(.named("Main"))); _ = pump()
+        let a = add(sim, wm, "a"); _ = pump()
+        sim.unresponsivePids = [a.pid]
+        wm.handle(.move(.up)); _ = pump()
+        sim.unresponsivePids = []; _ = pump()
+        expect(sim.windows[a]!.frame == aboveScreen.frame, "busy: a fills Above, got \(sim.windows[a]!.frame)")
+    }
+
+    // Focus goes with a window that a direction moves to another display. The
+    // other commands leave it behind, unless that leaves nothing to focus.
+    for (name, command, follows) in [("move right", Command.move(.right), true),
+                                     ("move to output", .moveToOutput(.direction(.right)), false),
+                                     ("move to workspace", .moveToWorkspace(.named("2")), false)] {
+        let (sim, wm, pump) = makeSim(screens: [mainScreen, sideScreen])
+        let a = add(sim, wm, "a"), b = add(sim, wm, "b", ownPid: a.pid); _ = pump()
+        sim.resetCounters()
+        wm.handle(command); _ = pump()
+        let focused = follows ? b : a
+        expect(wm.currentWorkspace.focusedWindow?.window == focused && sim.focusedWindow(pid: a.pid) == focused,
+               "\(name): \(follows ? "b" : "a") has the focus")
+        expect(wm.focusedOutputForTests.name == (follows ? "Side" : "Main"),
+               "\(name): focused \(wm.focusedOutputForTests.name)")
+        if !follows { wm.handle(command); _ = pump() }
+        expect(wm.focusedOutputForTests.name == "Side" && sim.activePid == a.pid,
+               "\(name): the last window takes the focus with it, got \(wm.focusedOutputForTests.name)")
+        expect(sim.activateFallbackCalls == 0, "\(name): Finder never gets the focus")
+    }
+
+    // The last tab isn't next to a display above, even one whose center is
+    // further right.
+    do {
+        let (sim, wm, pump) = makeSim(screens: [mainScreen, aboveScreen])
+        wm.handle(.focusOutput(.named("Main"))); _ = pump()
+        let a = add(sim, wm, "a"), b = add(sim, wm, "b"); _ = pump()
+        wm.handle(.layout(.tabbed)); _ = pump()
+        wm.handle(.focus(.right)); _ = pump()
+        expect(wm.focusedOutputForTests.name == "Main" && wm.currentWorkspace.focusedWindow?.window == b,
+               "tabs: focus right on the last tab does nothing")
+        wm.handle(.move(.right)); _ = pump()
+        expect(wm.currentWorkspace.allWindows.map(\.window) == [a, b], "tabs: move right on the last tab does nothing")
+        wm.handle(.focusOutput(.direction(.up))); _ = pump()
+        let c = add(sim, wm, "c"), d = add(sim, wm, "d"); _ = pump()
+        wm.handle(.layout(.tabbed)); wm.handle(.focus(.left)); wm.handle(.focus(.left)); _ = pump()
+        expect(wm.focusedOutputForTests.name == "Above" && wm.currentWorkspace.focusedWindow?.window == c,
+               "tabs: focus left on the first tab does nothing")
+        wm.handle(.focus(.down)); _ = pump()
+        expect(wm.focusedOutputForTests.name == "Main", "tabs: focus down reaches the display below")
+        wm.handle(.focus(.left)); wm.handle(.move(.up)); _ = pump()
+        expect(wm.focusedOutputForTests.name == "Above" && wm.currentWorkspace.focusedWindow?.window == a,
+               "tabs: a moves up with the focus")
+        expect(wm.currentWorkspace.allWindows.map(\.window) == [c, a, d] && coveredTabs(sim, wm.currentWorkspace).isEmpty,
+               "tabs: a opens as the active tab, after the one that was active")
+        expect(sim.windows[a]!.frame == sim.windows[c]!.frame, "tabs: a has the size of the other tabs")
+    }
+
+    // A floating window goes to the same place on the other display, and fits.
+    do {
+        let (sim, wm, pump) = makeSim(screens: [mainScreen, aboveScreen])
+        let home = wm.focusedOutputForTests
+        expect(home.name == "Above", "floating: Above comes first")
+        let a = add(sim, wm, "a"); _ = pump()
+        wm.handle(.floatingToggle); _ = pump()
+        sim.setFrame(a, CGRect(x: 600, y: -900, width: 1500, height: 800)); _ = pump()
+        expect(sim.windows[a]!.frame.width == 1500, "floating: a is wider than Main")
+        wm.handle(.moveToOutput(.named("Main"))); _ = pump()
+        let frame = sim.windows[a]!.frame
+        expect(frame.width == mainScreen.frame.width && inside(frame, mainScreen.frame),
+               "floating: a fits on Main, got \(frame)")
+        expect(sim.activePid == a.pid, "floating: a keeps the focus")
+        // To a workspace that isn't on screen, on the other display.
+        wm.handle(.workspace(.named("3"))); _ = pump()
+        _ = add(sim, wm, "c"); _ = pump()
+        wm.handle(.moveWorkspaceToOutput(.named("Above"))); _ = pump()
+        wm.handle(.workspace(.named("1"))); _ = pump()
+        let b = add(sim, wm, "b"); _ = pump()
+        wm.handle(.floatingToggle); _ = pump()
+        for (workspace, display) in [("2", mainScreen), ("3", aboveScreen)] {
+            wm.handle(.moveToWorkspace(.named(workspace))); _ = pump()
+            wm.handle(.workspace(.named(workspace))); _ = pump()
+            expect(inside(sim.windows[b]!.frame, display.frame),
+                   "floating: b is on \(display.name) with workspace \(workspace), got \(sim.windows[b]!.frame)")
+        }
+        wm.handle(.fullscreenToggle); _ = pump()
+        wm.handle(.moveWorkspaceToOutput(.named("Main"))); _ = pump()
+        expect(sim.windows[b]!.frame == mainScreen.frame, "floating: b is fullscreen on Main, got \(sim.windows[b]!.frame)")
+        wm.handle(.fullscreenToggle); _ = pump()
+        expect(sim.windows[b]!.frame.height < 860 && inside(sim.windows[b]!.frame, mainScreen.frame),
+               "floating: b leaves fullscreen on Main, got \(sim.windows[b]!.frame)")
+    }
+
+    // A floating window's app is busy while the window or its workspace moves.
+    for (name, commands) in [("window", [Command.moveToOutput(.named("Main"))]),
+                             ("workspace", [.moveWorkspaceToOutput(.named("Main"))]),
+                             ("window to a hidden workspace", [.moveToWorkspace(.named("3"))])] {
+        let (sim, wm, pump) = makeSim(screens: [mainScreen, aboveScreen])
+        wm.handle(.workspace(.named("3"))); _ = pump()
+        _ = add(sim, wm, "c"); _ = pump()
+        wm.handle(.moveWorkspaceToOutput(.named("Main"))); _ = pump()
+        wm.handle(.workspace(.named("2"))); _ = pump()
+        wm.handle(.focusOutput(.named("Above"))); _ = pump()
+        let a = add(sim, wm, "a"); _ = pump()
+        wm.handle(.floatingToggle); _ = pump()
+        expect(inside(sim.windows[a]!.frame, aboveScreen.frame), "busy float (\(name)): a starts on Above")
+        sim.unresponsivePids = [a.pid]
+        for command in commands { wm.handle(command); _ = pump() }
+        sim.unresponsivePids = []; _ = pump()
+        if name.contains("hidden") { wm.handle(.workspace(.named("3"))); _ = pump() }
+        expect(wm.focusedOutputForTests.name == "Main" && inside(sim.windows[a]!.frame, mainScreen.frame),
+               "busy float (\(name)): a is on Main after its app answers, got \(sim.windows[a]!.frame)")
+    }
+
+    // A size check can come while an inactive tab is at `parkCorner`, before
+    // shoji raises the active one, whose app doesn't have the focus.
+    do {
+        let (sim, wm, pump) = makeSim()
+        let back = add(sim, wm, "back"), other = add(sim, wm, "other"); _ = pump()
+        wm.handle(.focus(.left)); wm.handle(.split(.vertical)); wm.handle(.layout(.tabbed)); _ = pump()
+        let front = add(sim, wm, "front"); _ = pump()
+        wm.handle(.focus(.right)); _ = pump()
+        expect(wm.currentWorkspace.focusedWindow?.window == other, "size check: other has the focus")
+        wm.handle(.workspace(.named("3"))); _ = pump()
+        wm.reconcileAfterWake(); _ = pump()
+        sim.slowToShow = [back.pid, front.pid]
+        var delayed: [() -> Void] = []
+        let schedule = wm.scheduleAfter
+        wm.scheduleAfter = { _, block in delayed.append(block) }
+        wm.handle(.workspace(.named("1")))
+        var sawParked = false
+        for _ in 0..<4 {
+            let blocks = delayed
+            delayed.removeAll()
+            for block in blocks { block() }
+            guard wm.temporarilyParkedForTests.contains(back) else { continue }
+            sawParked = true
+            expect(sim.windows[back]!.frame.origin == wm.parkPointForTests,
+                   "size check: back stays at the corner, got \(sim.windows[back]!.frame)")
+        }
+        expect(sawParked, "size check: back waits at the corner")
+        wm.scheduleAfter = schedule
+        sim.slowToShow = []
+        for block in delayed { block() }
+        _ = pump()
+        expect(sim.windows[back]!.frame == sim.windows[front]!.frame && coveredTabs(sim, wm.currentWorkspace).isEmpty,
+               "size check: back is behind front in the end")
+    }
+
+    // A display with a floating window disconnects. macOS gives its coordinates
+    // to the other display.
+    do {
+        let (sim, wm, pump) = makeSim(screens: [mainScreen, sideScreen])
+        sim.asyncHides = true
+        wm.handle(.focusOutput(.named("Side"))); _ = pump()
+        let a = add(sim, wm, "a"); _ = pump()
+        wm.handle(.floatingToggle); _ = pump()
+        sim.setFrame(a, CGRect(x: 1500, y: 50, width: 1800, height: 1000)); _ = pump()
+        let moved = ScreenInfo(id: 1, name: "Main", frame: CGRect(x: 1440, y: 25, width: 1440, height: 875),
+                               full: CGRect(x: 1440, y: 0, width: 1440, height: 900))
+        wm.screens = { [moved] }
+        sim.displays = [moved.full]
+        wm.screensChanged()
+        sim.settleRequests(includingDeferredHides: true); _ = pump()
+        wm.handle(.workspace(.named("2"))); _ = pump()
+        expect(sim.windows[a]!.frame.origin != wm.parkPointForTests && inside(sim.windows[a]!.frame, moved.frame),
+               "disconnect: the floating window fits on Main, got \(sim.windows[a]!.frame)")
+    }
+
+    // A window that comes back from the corner of its display isn't checked.
+    do {
+        let (sim, wm, pump) = makeSim()
+        let x = add(sim, wm, "x"); _ = pump()
+        let y = sim.addWindow(title: "y", appName: "X", frame: CGRect(x: 0, y: 40, width: 600, height: 500),
+                              heightGrid: 17, ownPid: x.pid)
+        wm.manage(window: y, focusIt: true); _ = pump()
+        wm.handle(.moveToWorkspace(.named("2"))); _ = pump()
+        sim.resetCounters()
+        wm.handle(.workspace(.named("2"))); _ = pump()
+        expect(sim.setFrameCalls == 1, "one display: y gets its frame once, got \(sim.setFrameCalls)")
+    }
+
+    // The focused window closed without an event.
+    do {
+        let (sim, wm, pump) = makeSim(screens: [mainScreen, sideScreen])
+        let a = add(sim, wm, "a"), b = add(sim, wm, "b", ownPid: a.pid); _ = pump()
+        wm.handle(.moveToOutput(.direction(.right))); _ = pump()
+        sim.vanish(a)
+        wm.handle(.moveToWorkspace(.named("7"))); _ = pump()
+        expect(wm.focusedOutputForTests.name == "Main" && sim.activePid == -1 && !sim.windows[b]!.hidden,
+               "closed window: Finder gets the focus, got pid \(sim.activePid ?? 0)")
+        expect(wm.leafOrderForTests().map(\.0) == ["1", "2"], "closed window: workspace 7 isn't made for it")
+    }
+
+    // The user drags a floating window to the other display.
+    do {
+        let (sim, wm, pump) = makeSim(screens: [mainScreen, sideScreen])
+        let a = add(sim, wm, "a"), b = add(sim, wm, "b"); _ = pump()
+        wm.handle(.floatingToggle); _ = pump()
+        var isDown = true
+        wm.isMouseDown = { isDown }
+        sim.drag(b, to: CGPoint(x: 1300, y: 200))
+        for event in sim.takePendingEvents() { wm.handleAX(event) }
+        expect(wm.focusedOutputForTests.name == "Main", "drag: nothing changes before the drop")
+        sim.drag(b, to: CGPoint(x: 2000, y: 200))
+        for event in sim.takePendingEvents() { wm.handleAX(event) }
+        isDown = false; _ = pump()
+        expect(wm.focusedOutputForTests.name == "Side" && wm.currentWorkspace.focusedWindow?.window == b,
+               "drag: b belongs to Side's workspace and keeps the focus")
+        expect(sim.windows[b]!.frame.origin == CGPoint(x: 2000, y: 200), "drag: b stays where it was dropped")
+        wm.handle(.focusOutput(.named("Main"))); wm.handle(.workspace(.named("3"))); _ = pump()
+        expect(!sim.windows[b]!.hidden && sim.windows[a]!.hidden, "drag: b stays on screen when Main's workspace changes")
     }
 }
 
@@ -5445,6 +5708,8 @@ private func testRandomWalks() {
             ("focus output next", .focusOutput(.next)),
             ("move to output right", .moveToOutput(.direction(.right))),
             ("move to output left", .moveToOutput(.direction(.left))),
+            ("focus output up", .focusOutput(.direction(.up))),
+            ("move to output down", .moveToOutput(.direction(.down))),
             ("workspace next_on_output", .workspace(.nextOnOutput)),
             ("move workspace to output next", .moveWorkspaceToOutput(.next)),
             ("resize grow width", .resize(.change(.width, grow: true, px: 10, ppt: 10))),
@@ -5467,7 +5732,7 @@ private func testRandomWalks() {
             // and commands arrive mid-flight.
             cfg.animationDuration = seed % 3 == 2 ? 2.5 : 0
             var frameTick: (() -> Void)?
-            let screens = seed % 4 == 1 ? [mainScreen, sideScreen] : [mainScreen]
+            let screens = seed % 4 == 1 ? [mainScreen, seed % 8 == 1 ? sideScreen : aboveScreen] : [mainScreen]
             /// A manager on this seed's simulator, and its pump. A second call
             /// makes the next run of shoji.
             func boot() -> (WindowManager, () -> Int) {
@@ -5512,11 +5777,17 @@ private func testRandomWalks() {
                 var shown = Set<AXWindow>()
                 for (i, ws) in wm.visibleWorkspacesForTests.enumerated() {
                     let output = wm.outputs[i].frame.insetBy(dx: -1, dy: -1)
+                    let layout = LayoutEngine(config: cfg, globalFocus: nil).compute(workspace: ws, screen: wm.outputs[i].frame)
+                    let tiles = Dictionary(layout.frames) { _, last in last }
                     for node in ws.allWindows where !node.minimized {
                         shown.insert(node.window)
                         guard !hung.contains(node.window.pid), let s = sim.windows[node.window] else { continue }
                         if s.hidden { bad.append("'\(s.title)' should be on screen but its app is hidden") }
                         if s.frame.origin == corner { bad.append("'\(s.title)' should be on screen but is corner-parked") }
+                        if let tile = tiles[node.window], wm.animatingForTests.isEmpty, !sim.isBusy(pid: node.window.pid),
+                           s.frame != tile {
+                            bad.append("'\(s.title)' has the frame \(s.frame), not its tile \(tile)")
+                        }
                         if node.parent != nil, !output.contains(s.frame) {
                             bad.append("'\(s.title)' is tiled on \(wm.outputs[i].name) but its frame \(s.frame) is not inside it")
                         }
@@ -5715,7 +5986,8 @@ private func testRandomWalks() {
                 // The focused window can turn out to be gone, and its app then
                 // focuses its window on the other display.
                 let crossedDisplays = visibleAfter == visibleBefore
-                    && (name.hasPrefix("focus ") || name == "[wake]" || name == "[hung apps answer]")
+                    && (name.hasPrefix("focus ") || name.hasPrefix("move ") || name == "[wake]"
+                        || name == "[hung apps answer]")
                 if wm.currentWorkspace.name != wsBefore,
                    !name.hasPrefix("workspace "), !name.contains("cmd-tab"), !crossedDisplays,
                    !switchPending {

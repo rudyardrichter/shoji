@@ -9,7 +9,7 @@ Accessibility permissions to function.
 
 ![Demo of shoji: windows tile as they open, move, switch to tabs, split and resize, and a second workspace opens.](docs/demo.webp)
 
-Recorded with `animation_duration 180`. Animation is off by default.
+(This was recorded with `animation_duration 180`, but animation is off by default.)
 
 ## Features
 

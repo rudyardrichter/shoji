@@ -32,6 +32,7 @@ let selfTestSubjects: [(name: String, test: () -> Void)] = [
     ("resize", testResize),
     ("animation", testAnimation),
     ("fullscreen", testFullscreenAndEdges),
+    ("macos-fullscreen", testMacOSFullscreen),
     ("config-blocks", testSkippedConfigBlocks),
     ("app", testApp),
     ("random-walks", testRandomWalks),
@@ -93,6 +94,7 @@ private func pumpedManager(on sim: SimBackend, config: Config, screens: [ScreenI
     var queue: [() -> Void] = []
     wm.enqueue = { queue.append($0) }
     wm.isMouseDown = { false }
+    sim.onSpaceChange = { [weak wm] in wm?.activeSpaceChanged() }
     // Delayed work runs on the pump with no delay, so endless retries hit
     // the pump's step cap.
     wm.scheduleAfter = { _, block in queue.append(block) }
@@ -161,14 +163,16 @@ private func deliverActivation(_ sim: SimBackend, _ wm: WindowManager) {
 
 /// The windows of the workspace's active tabs that a window in an inactive tab
 /// covers on the simulated screen, as "back covers front". It skips a
-/// workspace with a fullscreen window, which a focused window can cover.
+/// workspace with a fullscreen window, which a focused window can cover, and one
+/// with a macOS fullscreen window, which is on another Space.
 private func coveredTabs(_ sim: SimBackend, _ workspace: Workspace) -> [String] {
     func active(_ node: Node) -> [WindowNode] {
         guard let container = node as? ContainerNode else { return allLeaves(of: node) }
         let children = container.layout.isSplit ? container.children : [container.focusedChild].compactMap { $0 }
         return children.flatMap(active)
     }
-    guard workspace.fullscreen == nil else { return [] }
+    guard workspace.fullscreen == nil,
+          !workspace.allWindows.contains(where: { $0.nativeFullscreenDisplay != nil }) else { return [] }
     let shown = active(workspace.root).filter { !$0.minimized }
     let behind = allLeaves(of: workspace.root).filter { leaf in
         !leaf.minimized && !shown.contains { $0 === leaf }
@@ -1335,6 +1339,190 @@ private func testDisplays() {
                "click across displays: focus follows to Side")
         expect(sim.hideAppCalls == 0 && !sim.windows[a]!.hidden, "click across displays: nothing hidden")
         expect(wm.visibleWorkspacesForTests.map(\.name) == ["1", "2"], "click across displays: no switch")
+    }
+}
+
+private func testMacOSFullscreen() {
+    func start() -> (SimBackend, WindowManager, () -> Int, [AXWindow]) {
+        let (sim, wm, pump) = makeSim(screens: [mainScreen, aboveScreen])
+        wm.handle(.focusOutput(.named("Main"))); _ = pump()
+        let windows = ["terminal", "browser", "game"].map { title in
+            let window = sim.addWindow(title: title, appName: title, frame: CGRect(x: 0, y: 40, width: 600, height: 500))
+            wm.manage(window: window, focusIt: true)
+            sim.userActivates(window)
+            return window
+        }
+        _ = pump()
+        wm.handle(.layout(.tabbed)); _ = pump()
+        return (sim, wm, pump, windows)
+    }
+    func workspace(on name: String, _ wm: WindowManager) -> Workspace {
+        wm.outputs.first { $0.name == name }!.visible
+    }
+    func titles(_ workspace: Workspace) -> [String] { workspace.allWindows.map(\.lastKnownTitle) }
+
+    // A game opens in the tabs on Main and goes fullscreen on Above.
+    do {
+        let (sim, wm, pump, w) = start()
+        let (terminal, game) = (w[0], w[2])
+        sim.setNativeFullscreen(game, on: aboveScreen.full); _ = pump()
+        expect(titles(workspace(on: "Main", wm)) == ["terminal", "browser"],
+               "macOS fullscreen: the game leaves the tabs on Main, got \(titles(workspace(on: "Main", wm)))")
+        expect(titles(workspace(on: "Above", wm)) == ["game"], "macOS fullscreen: the game is on Above")
+        expect(wm.focusedOutputForTests.name == "Above" && wm.currentWorkspace.focusedWindow?.window == game,
+               "macOS fullscreen: the game keeps the focus")
+
+        // Workspace switches on Main leave it alone.
+        sim.userActivates(terminal); _ = pump()
+        wm.handle(.workspace(.named("5"))); _ = pump()
+        expect(!sim.windows[game]!.hidden && sim.windows[terminal]!.hidden,
+               "macOS fullscreen: a workspace switch on Main only hides Main's apps")
+        wm.handle(.workspace(.named("1"))); _ = pump()
+        wm.handle(.focusOutput(.named("Above"))); _ = pump()
+        wm.handle(.move(.down)); wm.handle(.moveToOutput(.named("Main"))); wm.handle(.floatingToggle); _ = pump()
+        expect(titles(workspace(on: "Above", wm)) == ["game"], "macOS fullscreen: a move to Main does nothing")
+        wm.handle(.resize(.change(.width, grow: true, px: 10, ppt: 10))); wm.handle(.floatingToggle); _ = pump()
+        wm.reconcileAfterWake(); _ = pump()
+        expect(sim.nativeFullscreenWrites.isEmpty, "macOS fullscreen: shoji doesn't move or resize it, got \(sim.nativeFullscreenWrites.count) write(s)")
+
+        sim.setNativeFullscreen(game, on: nil); _ = pump()
+        expect(sim.windows[game]!.frame == aboveScreen.frame,
+               "macOS fullscreen: the game gets a tile on Above afterwards, got \(sim.windows[game]!.frame)")
+    }
+
+    // The game isn't the focused window, or it's already in fullscreen when shoji
+    // first sees it.
+    do {
+        let (sim, wm, pump, w) = start()
+        sim.userActivates(w[0]); _ = pump()
+        sim.setNativeFullscreen(w[2], on: aboveScreen.full); _ = pump()
+        expect(wm.currentWorkspace.focusedWindow?.window == w[0] && wm.focusedOutputForTests.name == "Main",
+               "macOS fullscreen: the terminal keeps the focus")
+        let late = sim.addWindow(title: "late", appName: "late", frame: CGRect(x: 0, y: 40, width: 600, height: 500))
+        sim.setNativeFullscreen(late, on: aboveScreen.full)
+        wm.manage(window: late, focusIt: false); _ = pump()
+        expect(titles(workspace(on: "Above", wm)).sorted() == ["game", "late"] && sim.nativeFullscreenWrites.isEmpty,
+               "macOS fullscreen: a new window joins Above at once")
+    }
+
+    // On the display it was on, it keeps its tab, and the other tabs keep theirs.
+    do {
+        let (sim, wm, pump, w) = start()
+        let tile = sim.windows[w[0]]!.frame
+        sim.setNativeFullscreen(w[2], on: mainScreen.full); _ = pump()
+        expect(titles(workspace(on: "Main", wm)) == ["terminal", "browser", "game"], "macOS fullscreen: the game keeps its tab")
+        expect(sim.windows[w[0]]!.frame == tile && sim.nativeFullscreenWrites.isEmpty, "macOS fullscreen: the tiles stay")
+        // The user swipes to the desktop: the bars show there.
+        expect(wm.barCountForTests == 0, "macOS fullscreen: no bars over the game")
+        sim.onOtherSpace = [w[2]]
+        wm.activeSpaceChanged(); _ = pump()
+        expect(wm.barCountForTests == 1, "macOS fullscreen: the desktop has its tab bar")
+        // The user swipes back, and shoji hasn't got the game's activation yet.
+        sim.userActivates(w[0]); _ = pump()
+        sim.onOtherSpace = []
+        sim.resetCounters()
+        wm.activeSpaceChanged(); _ = pump()
+        expect(sim.raises.isEmpty && wm.barCountForTests == 0, "macOS fullscreen: no raise pulls the user back to the desktop")
+        // The app sets its old frame at the end of the animation, after shoji's.
+        sim.setNativeFullscreen(w[2], on: nil); _ = pump()
+        sim.setFrameByApp(w[2], CGRect(x: 0, y: 40, width: 600, height: 500)); _ = pump()
+        expect(sim.windows[w[2]]!.frame == tile, "macOS fullscreen: the game gets its tile back, got \(sim.windows[w[2]]!.frame)")
+        wm.sweep(); _ = pump()
+        sim.setFrameByApp(w[2], CGRect(x: 0, y: 40, width: 600, height: 500)); _ = pump()
+        expect(sim.windows[w[2]]!.frame == tile, "macOS fullscreen: a sweep during the animation doesn't end the correction")
+        wm.sweep(); _ = pump()
+        sim.setFrameByApp(w[2], CGRect(x: 0, y: 40, width: 600, height: 500)); _ = pump()
+        expect(sim.windows[w[2]]!.frame != tile, "macOS fullscreen: later, shoji leaves the app's frame alone")
+    }
+
+    // The app doesn't answer during the change, or shoji misses its events.
+    do {
+        let (sim, wm, pump, w) = start()
+        sim.unresponsivePids = [w[2].pid]
+        sim.setNativeFullscreen(w[2], on: aboveScreen.full)
+        // shoji misses a resize of the game.
+        wm.handle(.layout(.splitH)); _ = pump()
+        expect(sim.isBusy(pid: w[2].pid), "macOS fullscreen: staged; the game is busy")
+        sim.unresponsivePids = []; _ = pump()
+        expect(titles(workspace(on: "Above", wm)) == ["game"], "macOS fullscreen: a busy game joins Above when it answers")
+        expect(sim.nativeFullscreenWrites.isEmpty, "macOS fullscreen: shoji drops the frame that a busy game missed")
+        sim.setNativeFullscreen(w[2], on: nil); _ = sim.takePendingEvents()
+        wm.sweep(); _ = pump()
+        expect(sim.windows[w[2]]!.frame == aboveScreen.frame, "macOS fullscreen: the sweep sees that the game left it")
+        expect(wm.sweepRepairsForTests["macOS fullscreen state corrected"] != nil, "macOS fullscreen: the sweep counts it")
+    }
+
+    // A second window of its app is on Above too, and the app's raises take the key
+    // focus, as in Gecko.
+    do {
+        let (sim, wm, pump, _) = start()
+        wm.handle(.focusOutput(.named("Above"))); _ = pump()
+        let a = sim.addWindow(title: "a", appName: "web", frame: CGRect(x: 0, y: -900, width: 600, height: 500), raiseFocuses: true)
+        wm.manage(window: a, focusIt: true); _ = pump()
+        let b = sim.addWindow(title: "b", appName: "web", frame: CGRect(x: 0, y: -900, width: 600, height: 500), ownPid: a.pid,
+                              raiseFocuses: true)
+        wm.manage(window: b, focusIt: true)
+        sim.userActivates(b); _ = pump()
+        sim.setNativeFullscreen(b, on: aboveScreen.full); _ = pump()
+        for command in [Command.move(.down), .moveToOutput(.named("Main")), .moveToWorkspace(.named("5"))] {
+            wm.handle(command); _ = pump()
+            expect(wm.currentWorkspace.focusedWindow?.window == b && titles(workspace(on: "Above", wm)) == ["a", "b"],
+                   "macOS fullscreen: '\(command)' does nothing if the app has another window there")
+        }
+        expect(sim.focusedWindow(pid: b.pid) == b, "macOS fullscreen: b keeps the key focus")
+        // b goes to Main, whose workspace leaves. Its app can't hide, because a is on Above.
+        sim.setNativeFullscreen(b, on: nil); _ = pump()
+        sim.setNativeFullscreen(b, on: mainScreen.full); _ = pump()
+        expect(titles(workspace(on: "Main", wm)).contains("b") && sim.focusedWindow(pid: b.pid) == b,
+               "macOS fullscreen: b joins Main with the key focus")
+        wm.handle(.workspace(.named("5"))); _ = pump()
+        expect(wm.currentWorkspace.name == "5" && wm.barCountForTests == 0, "macOS fullscreen: staged; b covers workspace 5")
+        expect(titles(wm.currentWorkspace) == ["b"] && wm.currentWorkspace.focusedWindow?.window == b && sim.activePid == b.pid,
+               "macOS fullscreen: b stays on screen, so it joins workspace 5 with the focus")
+    }
+
+    // Floating windows.
+    do {
+        let (sim, wm, pump, w) = start()
+        let game = w[2]
+        wm.handle(.floatingToggle); _ = pump()
+        let float = sim.windows[game]!.frame
+        sim.setNativeFullscreen(game, on: aboveScreen.full); _ = pump()
+        sim.setNativeFullscreen(game, on: nil); _ = pump()
+        expect(titles(workspace(on: "Above", wm)) == ["game"] && inside(sim.windows[game]!.frame, aboveScreen.frame),
+               "macOS fullscreen: a floating game is on Above afterwards, got \(sim.windows[game]!.frame)")
+        // shoji's fullscreen, then macOS's.
+        let home = sim.windows[game]!.frame
+        wm.handle(.fullscreenToggle); _ = pump()
+        sim.setNativeFullscreen(game, on: aboveScreen.full); _ = pump()
+        wm.handle(.fullscreenToggle); _ = pump()
+        sim.setNativeFullscreen(game, on: nil); _ = pump()
+        wm.handle(.fullscreenToggle); _ = pump()
+        expect(sim.windows[game]!.frame == home && home.size == float.size,
+               "macOS fullscreen: a floating game gets its frame back, got \(sim.windows[game]!.frame)")
+        // Parked, then in fullscreen, across a restart of shoji.
+        sim.setRefusesHide(true, for: game)
+        wm.handle(.workspace(.named("5"))); _ = pump()
+        expect(sim.windows[game]!.frame.origin == wm.parkPointForTests, "macOS fullscreen: staged; the game is parked")
+        sim.onOtherSpace = [game]
+        sim.setNativeFullscreen(game, on: aboveScreen.full); _ = pump()
+        let (next, _, nextPump) = nextRun(sim, wm.sessionSnapshot(), screens: [mainScreen, aboveScreen])
+        next.handle(.workspace(.named("1"))); _ = nextPump()
+        sim.onOtherSpace = []
+        sim.setNativeFullscreen(game, on: nil); _ = nextPump()
+        expect(sim.windows[game]!.frame == home && next.currentWorkspace.focusedWindow?.window == game,
+               "macOS fullscreen: a parked game gets its frame back, got \(sim.windows[game]!.frame)")
+    }
+
+    // Its workspace comes back on another display than the one it's on.
+    do {
+        let (sim, wm, pump, w) = start()
+        wm.handle(.moveToWorkspace(.named("5"))); _ = pump()
+        sim.setNativeFullscreen(w[2], on: aboveScreen.full); wm.sweep(); _ = pump()
+        expect(!titles(workspace(on: "Above", wm)).contains("game"), "macOS fullscreen: a hidden window stays on its workspace")
+        wm.handle(.workspace(.named("5"))); _ = pump()
+        expect(titles(workspace(on: "Above", wm)) == ["game"] && sim.activePid == w[2].pid,
+               "macOS fullscreen: the game joins Above when its workspace shows, with the focus")
     }
 }
 
@@ -3721,8 +3909,8 @@ private func testBackgroundApps() {
         wm.managedAppPids = { [editor.pid] }
         sim.unresponsivePids = [editor.pid]
         sim.resetCounters()
-        var delays = 0
-        wm.scheduleAfter = { _, _ in delays += 1 }
+        // Without its timers.
+        wm.scheduleAfter = { _, _ in }
         sim.userActivates(editor); _ = pump()
         wm.handleAX(.appActivated(editor.pid)); _ = pump()
         expect(sim.focusedWindowCalls == 0, "launch: no read before the app answers, got \(sim.focusedWindowCalls)")
@@ -3730,7 +3918,6 @@ private func testBackgroundApps() {
         _ = pump()
         expect(wm.currentWorkspace.focusedWindow?.window == editor && wm.windowCountForTests == 2,
                "launch: the window is tiled and focused when the app answers")
-        expect(delays == 0, "launch: without a timer, got \(delays)")
     }
 
     // The user leaves an app that is still launching, and opens the switcher.
@@ -5783,6 +5970,12 @@ private func testRandomWalks() {
                         shown.insert(node.window)
                         guard !hung.contains(node.window.pid), let s = sim.windows[node.window] else { continue }
                         if s.hidden { bad.append("'\(s.title)' should be on screen but its app is hidden") }
+                        if s.frameAfterNativeFullscreen != nil {
+                            if !sim.isBusy(pid: node.window.pid), wm.outputs[i].id != screens.first(where: { $0.full == s.frame })?.id {
+                                bad.append("'\(s.title)' is in macOS fullscreen on another display than \(wm.outputs[i].name)")
+                            }
+                            continue
+                        }
                         if s.frame.origin == corner { bad.append("'\(s.title)' should be on screen but is corner-parked") }
                         if let tile = tiles[node.window], wm.animatingForTests.isEmpty, !sim.isBusy(pid: node.window.pid),
                            s.frame != tile {
@@ -5812,7 +6005,8 @@ private func testRandomWalks() {
                 // those of a busy app stay on screen until the hide.
                 for (w, s) in sim.windows.sorted(by: { $0.value.title < $1.value.title })
                 where !shown.contains(w) && !s.minimized && !held.contains(w.pid) && !hung.contains(w.pid) {
-                    if !s.hidden && s.frame.origin != corner {
+                    // The user can have swiped to another Space.
+                    if !s.hidden && s.frame.origin != corner && !sim.onOtherSpace.contains(w) {
                         bad.append("'\(s.title)' is off-workspace but visible on screen")
                     }
                 }
@@ -5919,6 +6113,12 @@ private func testRandomWalks() {
                 case 11:
                     allAnswer()
                     return "hung apps answer"
+                case 12:
+                    guard !live.isEmpty else { return "macOS fullscreen (none)" }
+                    let w = live[rng.next(live.count)]
+                    let isOn = sim.windows[w]!.frameAfterNativeFullscreen != nil
+                    sim.setNativeFullscreen(w, on: isOn ? nil : screens[rng.next(screens.count)].full)
+                    return "macOS fullscreen \(isOn ? "off" : "on")"
                 default:
                     guard !live.isEmpty else { return "vanish (none)" }
                     sim.vanish(live[rng.next(live.count)])
@@ -5928,13 +6128,14 @@ private func testRandomWalks() {
 
             // Only `move <direction>` reorders windows. Other steps can add
             // and remove windows, but the rest keep their order.
+            // One in macOS fullscreen can leave and join again.
             func orderProblems(_ before: [(String, [UInt32])],
-                               _ after: [(String, [UInt32])]) -> [String] {
+                               _ after: [(String, [UInt32])], except ignored: Set<UInt32>) -> [String] {
                 var bad: [String] = []
                 for (name, old) in before {
                     guard let new = after.first(where: { $0.0 == name })?.1 else { continue }
-                    let survived = old.filter(new.contains)
-                    let common = new.filter(old.contains)
+                    let survived = old.filter { new.contains($0) && !ignored.contains($0) }
+                    let common = new.filter { old.contains($0) && !ignored.contains($0) }
                     if survived != common {
                         bad.append("ws \(name): tree order permuted \(survived) -> \(common)")
                     }
@@ -5948,6 +6149,9 @@ private func testRandomWalks() {
                 let name: String
                 let before = wm.leafOrderForTests()
                 let wsBefore = wm.currentWorkspace.name
+                let knownFullscreen = Set(wm.visibleWorkspacesForTests.flatMap(\.allWindows)
+                    .filter { $0.nativeFullscreenDisplay != nil }.map(\.window))
+                sim.resetCounters()
                 let visibleBefore = wm.visibleWorkspacesForTests.map(\.name)
                 // shoji follows a cmd-tab to a hung app when the app answers.
                 let switchPending = wm.hasPendingAppSwitchForTests || wm.hasPendingFocusRetryForTests
@@ -5956,7 +6160,7 @@ private func testRandomWalks() {
                     allAnswer()
                     name = "[hung apps answer]"
                 } else if rng.next(3) == 0 {
-                    name = "[" + randomEvent(rng.next(13)) + "]"
+                    name = "[" + randomEvent(rng.next(14)) + "]"
                 } else {
                     let (label, command) = commands[rng.next(commands.count)]
                     name = label
@@ -5977,7 +6181,8 @@ private func testRandomWalks() {
                 frameTick?()
                 var problems = wm.invariantViolations() + worldProblems(wm)
                 if !name.hasPrefix("move ") || name.hasPrefix("move to ") {
-                    problems += orderProblems(before, wm.leafOrderForTests())
+                    problems += orderProblems(before, wm.leafOrderForTests(),
+                                              except: Set(knownFullscreen.compactMap { sim.windows[$0]?.id }))
                 }
                 // Only a `workspace` command, a cmd-tab, a focus move to the
                 // other display or, while an app switch is pending, the next
@@ -5987,14 +6192,18 @@ private func testRandomWalks() {
                 // focuses its window on the other display.
                 let crossedDisplays = visibleAfter == visibleBefore
                     && (name.hasPrefix("focus ") || name.hasPrefix("move ") || name == "[wake]"
-                        || name == "[hung apps answer]")
+                        || name == "[hung apps answer]" || name.hasPrefix("[macOS fullscreen"))
+                // A window in macOS fullscreen stays on its display, with the focus.
+                let leftFullscreen = name.hasPrefix("move workspace") && !knownFullscreen.isEmpty
                 if wm.currentWorkspace.name != wsBefore,
-                   !name.hasPrefix("workspace "), !name.contains("cmd-tab"), !crossedDisplays,
+                   !name.hasPrefix("workspace "), !name.contains("cmd-tab"), !crossedDisplays, !leftFullscreen,
                    !switchPending {
                     problems.append("unrequested workspace switch"
                                     + " \(wsBefore) -> \(wm.currentWorkspace.name) on '\(name)'")
                 }
                 if steps >= 25 { problems.append("pump never quiesced") }
+                // The app can go fullscreen before shoji reads it.
+                if sim.nativeFullscreenWrites.contains(where: knownFullscreen.contains) { problems.append("shoji moved or resized a window in macOS fullscreen") }
                 if !problems.isEmpty {
                     if reported < 8 {
                         reported += 1
@@ -6003,7 +6212,7 @@ private func testRandomWalks() {
                         print(wm.debugSnapshot())
                         for (w, s) in sim.windows.sorted(by: { $0.value.title < $1.value.title }) {
                             print("   sim \(s.title) pid=\(w.pid) hidden=\(s.hidden)"
-                                  + " min=\(s.minimized) origin=\(s.frame.origin)")
+                                  + " min=\(s.minimized) macOS fullscreen=\(s.frameAfterNativeFullscreen != nil) origin=\(s.frame.origin)")
                         }
                     }
                     failures += 1

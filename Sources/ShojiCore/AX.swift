@@ -97,6 +97,15 @@ struct AXWindow: Hashable {
         return value as? Bool ?? false
     }
 
+    /// nil if the app didn't answer.
+    var nativeFullscreen: NativeFullscreen? {
+        var value: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(element, "AXFullScreen" as CFString, &value)
+        if AXTimeouts.check(result, from: element) == .cannotComplete { return nil }
+        guard value as? Bool == true else { return .off }
+        return frame.map { .on($0) }
+    }
+
     /// A read from a busy app times out with kAXErrorCannotComplete, so
     /// `.unknown` doesn't mean the window is gone.
     var liveness: WindowLiveness {

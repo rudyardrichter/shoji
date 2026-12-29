@@ -12,6 +12,8 @@ final class SimBackend: WindowBackend {
         var title: String
         var appName: String
         var minimized = false
+        /// In macOS fullscreen, the frame that the app gives it afterwards.
+        var frameAfterNativeFullscreen: CGRect?
         var hidden = false
         var valid = true
         /// A closed window that the window server still lists.
@@ -47,6 +49,11 @@ final class SimBackend: WindowBackend {
     /// Apps whose windows don't show after an unhide until the test takes them
     /// out of this set.
     var slowToShow: Set<pid_t> = []
+    /// Called when a window in macOS fullscreen shows or goes, as its Space does.
+    var onSpaceChange: (() -> Void)?
+    private func reportSpaceChange(of pid: pid_t) {
+        if windows.contains(where: { $0.key.pid == pid && $0.value.frameAfterNativeFullscreen != nil }) { onSpaceChange?() }
+    }
     /// Called when an unhidden app's windows have shown.
     var onShow: (() -> Void)?
     private var focusedByPid: [pid_t: AXWindow] = [:]
@@ -140,6 +147,7 @@ final class SimBackend: WindowBackend {
     private func setHidden(_ hidden: Bool, pid: pid_t) {
         for window in order where window.pid == pid { windows[window]?.hidden = hidden }
         if hidden { showing.remove(pid) }
+        reportSpaceChange(of: pid)
     }
 
     /// `isAppHidden` changes at once, and the windows show later.
@@ -158,6 +166,7 @@ final class SimBackend: WindowBackend {
         stack.removeAll { $0.pid == pid }
         let behindActive = stack.lastIndex { $0.pid == activePid && isOnScreen($0) }.map { $0 + 1 } ?? 0
         stack.insert(contentsOf: shown, at: behindActive)
+        reportSpaceChange(of: pid)
         onShow?()
     }
 
@@ -167,7 +176,7 @@ final class SimBackend: WindowBackend {
     }
 
     private func isOnScreen(_ window: AXWindow) -> Bool {
-        windows[window].map { !$0.hidden && !$0.minimized && !$0.orderedOut && !showing.contains(window.pid) } ?? false
+        windows[window].map { !$0.hidden && !$0.minimized && !$0.orderedOut && !showing.contains(window.pid) && !onOtherSpace.contains(window) } ?? false
     }
 
     private func dropActivationRequests() {
@@ -275,9 +284,29 @@ final class SimBackend: WindowBackend {
         pending.append(.titleChanged(window))
     }
 
+    /// The user (or the app) puts a window in macOS fullscreen on a display, or
+    /// takes it out if `display` is nil.
+    func setNativeFullscreen(_ window: AXWindow, on display: CGRect?) {
+        guard let sim = windows[window], !sim.minimized, (sim.frameAfterNativeFullscreen != nil) != (display != nil) else { return }
+        windows[window]?.frameAfterNativeFullscreen = display == nil ? nil : sim.frame
+        let frame = display ?? sim.frameAfterNativeFullscreen!
+        let shownOn = self.display(of: frame)
+        windows[window]?.frame = frame
+        windows[window]?.knownDisplay = shownOn
+        pending.append(.windowMovedOrResized(window))
+    }
+
+    /// Windows on a macOS Space that isn't on screen.
+    var onOtherSpace: Set<AXWindow> = []
+
+    func setFrameByApp(_ window: AXWindow, _ frame: CGRect) { move(window, to: frame) }
+
+    /// The windows in macOS fullscreen that shoji set the frame or position of.
+    private(set) var nativeFullscreenWrites: [AXWindow] = []
+
     /// The user (or the app) minimizes a window; AX reports it a moment later.
     func minimize(_ window: AXWindow) {
-        guard windows[window] != nil else { return }
+        guard let sim = windows[window], sim.frameAfterNativeFullscreen == nil else { return }
         windows[window]?.minimized = true
         pending.append(.minimizeChanged(window))
     }
@@ -340,6 +369,7 @@ final class SimBackend: WindowBackend {
         visibleExits = 0
         positionWrites = []
         raises = []
+        nativeFullscreenWrites = []
         unhides = []
         promotions = 0
     }
@@ -357,7 +387,8 @@ final class SimBackend: WindowBackend {
     }
 
     private func move(_ window: AXWindow, to frame: CGRect) {
-        guard let sim = windows[window], sim.frame != frame else { return }
+        // macOS doesn't move a window in fullscreen.
+        guard let sim = windows[window], sim.frame != frame, sim.frameAfterNativeFullscreen == nil else { return }
         if !sim.hidden { countVisibleMove(to: frame) }
         windows[window]?.frame = frame
         if display(of: frame) != sim.knownDisplay { requests.append(.learnDisplay(window)) }
@@ -459,6 +490,13 @@ final class SimBackend: WindowBackend {
         guard answers(window.pid) else { return nil }
         return windows[window]?.minimized ?? false
     }
+    func nativeFullscreen(of window: AXWindow) -> NativeFullscreen? {
+        guard answers(window.pid) else { return nil }
+        return windows[window].map(Self.nativeFullscreen) ?? .off
+    }
+    private static func nativeFullscreen(_ sim: SimWindow) -> NativeFullscreen {
+        sim.frameAfterNativeFullscreen == nil ? .off : .on(sim.frame)
+    }
     func frame(of window: AXWindow) -> CGRect? {
         return busy.frame(of: window) ?? ask(window)?.frame
     }
@@ -480,6 +518,7 @@ final class SimBackend: WindowBackend {
             guard windows[window]?.valid == true else { continue }
             survey.minimized[window] = windows[window]?.minimized
             survey.titles[window] = windows[window]?.title
+            survey.nativeFullscreen[window] = windows[window].map(Self.nativeFullscreen)
         }
         if asyncSurveys { requests.append(.survey(survey, done)) } else { done(survey) }
     }
@@ -500,6 +539,7 @@ final class SimBackend: WindowBackend {
         }
         setFrameCalls += 1
         guard let sim = windows[window] else { return }
+        if sim.frameAfterNativeFullscreen != nil { nativeFullscreenWrites.append(window) }
         move(window, to: rounded(limited(rect, for: sim), for: sim))
     }
 
@@ -511,6 +551,7 @@ final class SimBackend: WindowBackend {
         setPositionCalls += 1
         positionWrites.append(window)
         guard let sim = windows[window] else { return }
+        if sim.frameAfterNativeFullscreen != nil { nativeFullscreenWrites.append(window) }
         move(window, to: CGRect(origin: point, size: sim.frame.size))
     }
 

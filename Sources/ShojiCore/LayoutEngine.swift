@@ -49,7 +49,7 @@ struct LayoutEngine {
         let outer = config.gapsOuter + config.gapsInner
         layout(node: workspace.root, in: screen.insetBy(dx: outer, dy: outer), into: &result)
 
-        if let full = workspace.fullscreen, !full.minimized {
+        if let full = workspace.fullscreen, full.isPlaced {
             result.bars.removeAll()
             result.frames.removeAll { $0.0 == full.window }
             result.frames.append((full.window, screen))
@@ -58,7 +58,7 @@ struct LayoutEngine {
         }
 
         // Floating windows keep their own frames; we only raise them.
-        for floating in workspace.floating where !floating.minimized {
+        for floating in workspace.floating where floating.isPlaced {
             result.raised.append(floating.window)
         }
         // The manager raises the focused window last.
@@ -74,7 +74,7 @@ struct LayoutEngine {
                         visible: Bool = true) {
         switch node {
         case let leaf as WindowNode:
-            if leaf.minimized { return }
+            guard leaf.isPlaced else { return }
             if config.drawLeafTitleBars {
                 if visible {
                     let bar = CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: config.titleHeight)
@@ -122,14 +122,14 @@ struct LayoutEngine {
                         // The active tab's windows are raised above every
                         // inactive sibling; nested containers then raise their
                         // own active tab (later raises win).
-                        for leaf in allLeaves(of: child) where !leaf.minimized {
+                        for leaf in allLeaves(of: child) where leaf.isPlaced {
                             result.raised.append(leaf.window)
                         }
                     }
                     if let leaf = child as? WindowNode {
                         // The tab strip is this window's title bar, so the
                         // window doesn't get a bar of its own.
-                        if !leaf.minimized {
+                        if leaf.isPlaced {
                             result.frames.append((leaf.window, content))
                         }
                     } else {

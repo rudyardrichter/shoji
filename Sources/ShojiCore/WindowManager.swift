@@ -107,6 +107,7 @@ final class WindowManager {
     var focusedOutputForTests: Output { focusedOutput }
     var visibleWorkspacesForTests: [Workspace] { visibleWorkspaces }
     var parkPointForTests: CGPoint { parkCorner }
+    var barCountForTests: Int { shownBars.count }
 
     // MARK: - Startup
 
@@ -141,6 +142,7 @@ final class WindowManager {
         }
         on(NSWorkspace.didWakeNotification) { wm, _ in wm.systemDidWake("system wake") }
         on(NSWorkspace.screensDidWakeNotification) { wm, _ in wm.systemDidWake("displays wake") }
+        on(NSWorkspace.activeSpaceDidChangeNotification) { wm, _ in wm.activeSpaceChanged() }
         on(NSApplication.didChangeScreenParametersNotification, from: .default) { wm, _ in wm.screensChanged() }
         // Unlock has no NSWorkspace notification; it's a distributed one.
         on(Quarantine.screenUnlocked, from: DistributedNotificationCenter.default()) { wm, _ in
@@ -235,7 +237,14 @@ final class WindowManager {
     /// windows or raise and focus them.
     private func appAnswered(_ pid: pid_t, windows listed: [AXWindow]?, missed: MissedCalls) {
         // The app can have replaced a window's element, so call the node's.
+        // It can have gone fullscreen since.
+        for window in missed.writes.keys {
+            guard let node = nodes[window], let state = backend.nativeFullscreen(of: window) else { continue }
+            let display = self.display(of: state)
+            if display != node.nativeFullscreenDisplay { nativeFullscreenChanged(node, to: display) }
+        }
         let writes = missed.writes.values.map { (node: nodes[$0.window], write: $0) }
+            .filter { $0.node?.nativeFullscreenDisplay == nil }
         let unminimized = missed.unminimized.compactMap { nodes[$0] }
         // After wake, `reconcileAfterWake` does the rest.
         if !isSettling { _ = adopt(listed, of: pid) }
@@ -248,9 +257,9 @@ final class WindowManager {
         for window in windows(of: pid) where unwatched.contains(window) { watch(window) }
         // The Dock can still have a window that was just unminimized.
         let justUnminimized = Set(unminimized.map(\.window))
-        let minimized = nodes.filter { !justUnminimized.contains($0.key) }.mapValues(\.minimized)
+        let before = nodes.filter { !justUnminimized.contains($0.key) }.mapValues(ReadState.init)
         backend.survey(pids: [], windows: windows(of: pid)) { [weak self] survey in
-            _ = self?.update(from: survey, minimizedBefore: minimized)
+            self?.update(from: survey, before: before)
         }
         // `park` leaves a floating window where it is if it can't read the frame.
         if !hiddenApps.contains(pid), heldHides[pid] == nil {
@@ -288,17 +297,36 @@ final class WindowManager {
         }
     }
 
-    /// Records the titles and minimized states in the survey. Returns how many
-    /// minimized states were wrong. `minimizedBefore` is what shoji had recorded
-    /// before the survey; an event can have changed it since.
-    private func update(from survey: Survey, minimizedBefore: [AXWindow: Bool]) -> Int {
-        var corrected = 0
+    /// What shoji has recorded about a window that a survey reads too.
+    private struct ReadState {
+        let minimized: Bool
+        let nativeFullscreenDisplay: UInt32?
+        init(_ node: WindowNode) {
+            minimized = node.minimized
+            nativeFullscreenDisplay = node.nativeFullscreenDisplay
+        }
+    }
+
+    /// Records the state of the windows in the survey. Returns how many minimized
+    /// and fullscreen states were wrong. `before` is what shoji had recorded before
+    /// the survey; something else can have changed it since.
+    @discardableResult
+    private func update(from survey: Survey, before: [AXWindow: ReadState]) -> (minimized: Int, fullscreen: Int) {
+        var corrected = (minimized: 0, fullscreen: 0)
         for (window, node) in nodes {
             if let title = survey.titles[window] { retitle(node, title) }
-            if let minimized = survey.minimized[window], node.minimized == minimizedBefore[window],
+            guard let before = before[window] else { continue }
+            if let minimized = survey.minimized[window], node.minimized == before.minimized,
                node.minimized != minimized {
-                corrected += 1
+                corrected.minimized += 1
                 minimizeChanged(node, to: minimized)
+            }
+            if let fullscreen = survey.nativeFullscreen[window],
+               node.nativeFullscreenDisplay == before.nativeFullscreenDisplay {
+                let display = self.display(of: fullscreen)
+                guard display != node.nativeFullscreenDisplay else { continue }
+                corrected.fullscreen += 1
+                nativeFullscreenChanged(node, to: display)
             }
         }
         return corrected
@@ -459,7 +487,8 @@ final class WindowManager {
     /// what shoji read about the window can then be wrong; `appAnswered` adopts it.
     private func makeNode(for window: AXWindow, id windowID: UInt32?) -> WindowNode? {
         let title = backend.title(of: window)
-        guard let minimized = backend.isMinimized(window), !backend.isBusy(pid: window.pid) else { return nil }
+        guard let minimized = backend.isMinimized(window), let fullscreen = backend.nativeFullscreen(of: window),
+              !backend.isBusy(pid: window.pid) else { return nil }
         let node = WindowNode(window: window)
         if outputs.count == 1 { node.displayID = outputs[0].id }
         node.windowID = windowID
@@ -467,6 +496,7 @@ final class WindowManager {
         node.lastKnownTitle = title ?? ""
         node.appName = backend.appName(pid: window.pid) ?? ""
         node.minimized = minimized
+        node.nativeFullscreenDisplay = display(of: fullscreen)
         nodes[window] = node
         watch(window)
         return node
@@ -757,8 +787,12 @@ final class WindowManager {
             for entry in saved.floating {
                 guard let node = node(for: entry) else { continue }
                 ws.floating.append(node)
-                // After a crash, a parked floating window is in the corner.
-                if let stashed = entry.stashedFrame, backend.frame(of: node.window)?.origin == parkCorner {
+                // After a crash, a parked floating window is in the corner, or goes
+                // there when it leaves macOS fullscreen. The user can't have moved
+                // the window of a hidden app since.
+                if let stashed = entry.stashedFrame,
+                   node.nativeFullscreenDisplay != nil || backend.isAppHidden(pid: node.window.pid)
+                    || backend.frame(of: node.window)?.origin == parkCorner {
                     node.stashedFrame = stashed
                     hiddenWindows.insert(node.window)
                 }
@@ -857,6 +891,10 @@ final class WindowManager {
             if let node = nodes[window], let title = backend.title(of: window) { retitle(node, title) }
 
         case .windowMovedOrResized(let window):
+            if nodes[window] != nil, !isMouseDown() {
+                movedWindows.insert(window)
+                scheduleNativeFullscreenCheck()
+            }
             guard let node = nodes[window], let ws = workspace(of: node), isVisible(ws) else { return }
             if hiddenWindows.contains(window) { return }
             if node.parent == nil {
@@ -905,6 +943,116 @@ final class WindowManager {
             // of the Dock is on screen.
             parkUntilHidden([node.window])
         }
+    }
+
+    // MARK: - macOS fullscreen
+    //
+    // The window is on a Space of its own on one display. The layout skips it.
+
+    private func display(of fullscreen: NativeFullscreen) -> UInt32? {
+        guard case .on(let frame) = fullscreen else { return nil }
+        return (output(at: frame) ?? focusedOutput).id
+    }
+
+    private func nativeFullscreenChanged(_ node: WindowNode, to display: UInt32?) {
+        let window = node.window
+        debugLog("macOS fullscreen: \(describe(node)) \(display.map { "on display \($0)" } ?? "left it")")
+        node.fullscreenExitSweeps = display == nil ? 2 : 0
+        node.nativeFullscreenDisplay = display
+        node.displayID = nil
+        node.sizeChecks = nil
+        cancelMotion(window)
+        assignedFrames[window] = nil
+        if let frame = temporarilyParked.removeValue(forKey: window), node.parent == nil { node.stashedFrame = frame }
+        if display == nil {
+            if isShown(window) {
+                correctFrames(afterFullscreen: [node])
+            } else if !hiddenApps.contains(window.pid), heldHides[window.pid] == nil {
+                park(window)
+            }
+        }
+        scheduleRelayout()
+    }
+
+    /// The bars and raises of a display depend on the Space it shows.
+    func activeSpaceChanged() { scheduleRelayout() }
+
+    /// Windows that moved or resized since shoji last checked whether they're in
+    /// macOS fullscreen, which has no notification.
+    private var movedWindows: Set<AXWindow> = []
+    private var isCheckingNativeFullscreen = false
+
+    private func scheduleNativeFullscreenCheck() {
+        guard !movedWindows.isEmpty, !isCheckingNativeFullscreen else { return }
+        isCheckingNativeFullscreen = true
+        scheduleAfter(0.1) { [weak self] in
+            guard let self else { return }
+            let windows = self.movedWindows.filter { self.nodes[$0] != nil }
+            self.movedWindows.removeAll()
+            let before = self.nodes.mapValues(ReadState.init)
+            self.backend.survey(pids: [], windows: Array(windows)) { [weak self] survey in
+                guard let self else { return }
+                self.isCheckingNativeFullscreen = false
+                // `reconcileAfterWake` sweeps.
+                if !self.isSettling {
+                    self.update(from: survey, before: before)
+                    self.correctFrames(afterFullscreen: windows.compactMap { self.nodes[$0] })
+                }
+                self.scheduleNativeFullscreenCheck()
+            }
+        }
+    }
+
+    private func correctFrames(afterFullscreen candidates: [WindowNode]) {
+        for node in candidates where node.fullscreenExitSweeps > 0 {
+            guard let ws = workspace(of: node), isVisible(ws) else { continue }
+            if node.parent != nil {
+                node.sizeChecks = 0
+            } else {
+                moveFloating(node, to: output(of: ws))
+            }
+        }
+        scheduleSizeCheck()
+    }
+
+    /// i3: a window that goes fullscreen on another display joins the workspace there.
+    /// So does one that stays on screen after its workspace left, because its app
+    /// can't be hidden.
+    private func joinNativeFullscreenDisplays() {
+        for node in nodes.values {
+            guard let display = node.nativeFullscreenDisplay, let old = workspace(of: node),
+                  let output = outputs.first(where: { $0.id == display }), output.visible !== old,
+                  isVisible(old) || isStuckOnScreen(node) else { continue }
+            let hadFocus = old === current && old.focusedWindow === node
+            let destination = output.visible
+            debugLog("macOS fullscreen: \(describe(node)) joins ws \(destination.name) on \(output.name)")
+            transfer(node, from: old, to: destination)
+            if old.isEmpty, !isVisible(old) { workspaces.removeAll { $0 === old } }
+            if hadFocus { focusedOutput = output }
+            if hadFocus || destination !== current {
+                destination.recordFocus(node)
+            } else if destination.focusedWindow === node {
+                // The workspace was empty, so Finder has the focus.
+                requestFocus(node.window)
+            }
+        }
+    }
+
+    private func isStuckOnScreen(_ node: WindowNode) -> Bool {
+        let pid = node.window.pid
+        let isHiding = hiddenApps.contains(pid) || pendingHides.contains(pid) || heldHides[pid] != nil
+        return node.nativeFullscreenDisplay != nil && (!isHiding || hasVisibleWindows(pid)) && fillsScreen(node)
+    }
+
+    /// Whether the window is in macOS fullscreen and its Space is on screen. The user
+    /// can swipe to another one.
+    private func fillsScreen(_ node: WindowNode) -> Bool {
+        guard node.nativeFullscreenDisplay != nil else { return false }
+        return node.windowID.map { backend.isOSWindowOnScreen(id: $0) == true } ?? true
+    }
+
+    private func isCovered(_ output: Output) -> Bool {
+        nodes.values.contains { $0.nativeFullscreenDisplay == output.id && fillsScreen($0) }
     }
 
     var now: () -> Date = { Date() }
@@ -1121,7 +1269,7 @@ final class WindowManager {
     private func parkUntilHidden(_ windows: [AXWindow]) {
         for window in windows {
             // The windows of a busy app stay on screen until the hide.
-            guard let node = nodes[window], temporarilyParked[window] == nil, !node.minimized,
+            guard let node = nodes[window], temporarilyParked[window] == nil, node.isPlaced,
                   !isShown(window), !hiddenApps.contains(window.pid),
                   let frame = backend.frame(of: window) else { continue }
             temporarilyParked[window] = frame
@@ -1691,17 +1839,17 @@ final class WindowManager {
         surveyCount += 1
         let id = surveyCount
         surveyInFlight = id
-        let minimized = nodes.mapValues(\.minimized)
+        let before = nodes.mapValues(ReadState.init)
         backend.survey(pids: Array(observers.keys), windows: Array(nodes.keys)) { [weak self] survey in
             // A sweep after wake replaces the one that started before it.
             guard let self, self.surveyInFlight == id else { return }
             self.surveyInFlight = nil
             self.sweepIsAfterWake = afterWake
-            Profiler.span("sweep") { self.sweepNow(survey, minimizedBefore: minimized) }
+            Profiler.span("sweep") { self.sweepNow(survey, before: before) }
         }
     }
 
-    private func sweepNow(_ survey: Survey, minimizedBefore: [AXWindow: Bool]) {
+    private func sweepNow(_ survey: Survey, before: [AXWindow: ReadState]) {
         // While settling, busy apps list no windows and replaced elements read
         // as new windows. `reconcileAfterWake` sweeps afterwards.
         if isSettling {
@@ -1746,7 +1894,11 @@ final class WindowManager {
         let unwatchedBefore = unwatched.count
         for window in unwatched { watch(window) }
         repaired("window events registered", count: unwatchedBefore - unwatched.count)
-        repaired("minimized state corrected", count: update(from: survey, minimizedBefore: minimizedBefore))
+        correctFrames(afterFullscreen: Array(nodes.values))
+        for node in nodes.values where node.fullscreenExitSweeps > 0 { node.fullscreenExitSweeps -= 1 }
+        let corrected = update(from: survey, before: before)
+        repaired("minimized state corrected", count: corrected.minimized)
+        repaired("macOS fullscreen state corrected", count: corrected.fullscreen)
         for (window, node) in nodes {
             // shoji managed the window after the survey.
             guard let liveness = survey.liveness[window] else { continue }
@@ -1955,6 +2107,8 @@ final class WindowManager {
         let onScreen = windowsOnScreen
         let offScreen = windows(of: pid).filter { !onScreen.contains($0) }
         for window in offScreen { park(window) }
+        // Only a layout deals with these, since they can't be parked.
+        if offScreen.contains(where: { nodes[$0]?.nativeFullscreenDisplay != nil }) { scheduleRelayout() }
         return !offScreen.isEmpty
     }
 
@@ -2037,8 +2191,7 @@ final class WindowManager {
             guard node.parent == nil, let old = workspace(of: node), isVisible(old), old.fullscreen !== node,
                   let output = frame.flatMap(output(at:)), output.visible !== old else { continue }
             let hadFocus = old === current && old.focusedWindow === node
-            old.remove(node)
-            output.visible.floating.append(node)
+            transfer(node, from: old, to: output.visible)
             debugLog("drag: \(describe(node)) dropped on \(output.name)")
             if hadFocus { focus(node: node) }
         }
@@ -2061,6 +2214,9 @@ final class WindowManager {
             let part = LayoutEngine(config: config, globalFocus: focus)
                 .compute(workspace: output.visible, screen: output.frame)
             result.frames += part.frames
+            // The bars would show over the fullscreen window, and a raise can make
+            // macOS leave its Space.
+            guard !isCovered(output) else { continue }
             result.raised += part.raised
             result.bars += part.bars
         }
@@ -2068,6 +2224,7 @@ final class WindowManager {
     }
 
     private func applyLayout() {
+        joinNativeFullscreenDisplays()
         refusedHide.subtract(visibleWindows.map { $0.window.pid })
 
         let result = Profiler.op("layout") { computeLayout() }
@@ -2081,7 +2238,7 @@ final class WindowManager {
 
         // The layout only frames a floating window in fullscreen, so restore
         // floating ones to `stashedFrame`.
-        for node in visibleWorkspaces.flatMap(\.floating) where hiddenWindows.contains(node.window) {
+        for node in visibleWorkspaces.flatMap(\.floating) where node.nativeFullscreenDisplay == nil {
             if let stashed = node.stashedFrame {
                 backend.setFrame(node.window, stashed)
                 node.stashedFrame = nil
@@ -2090,7 +2247,7 @@ final class WindowManager {
         }
 
         for ws in visibleWorkspaces {
-            for node in ws.floating where node !== ws.fullscreen {
+            for node in ws.floating where node !== ws.fullscreen && node.nativeFullscreenDisplay == nil {
                 guard let restore = node.preFullscreenFrame else { continue }
                 backend.setFrame(node.window, restore)
                 node.preFullscreenFrame = nil
@@ -2098,9 +2255,8 @@ final class WindowManager {
             }
         }
 
-        // A minimized window doesn't get a frame, so the loop below wouldn't
-        // remove it from `hiddenWindows`.
-        for node in visibleWindows where node.minimized {
+        // The loop below wouldn't remove these from `hiddenWindows`.
+        for node in visibleWindows where !node.isPlaced {
             hiddenWindows.remove(node.window)
         }
 
@@ -2143,9 +2299,7 @@ final class WindowManager {
         // Some apps focus a window when it's raised, and the focus event
         // schedules a relayout.
         if zOrderDisturbed || result.raised != lastRaised { raise(result) }
-        if barsEnabled {
-            Profiler.op("bars") { titleBars.update(bars: result.bars, config: config) }
-        }
+        showBars(result.bars)
         if current.name != reportedWorkspaceName {
             reportedWorkspaceName = current.name
             onWorkspaceChange(current.name)
@@ -2223,11 +2377,11 @@ final class WindowManager {
         // The focused output's window goes last; a raise makes a window
         // its app's key window.
         for output in outputs where output !== focusedOutput {
-            if let focus = output.visible.focusedWindow, !focus.minimized {
+            if let focus = output.visible.focusedWindow, focus.isPlaced, !isCovered(output) {
                 backend.raise(focus.window)
             }
         }
-        if let focus = current.focusedWindow, !focus.minimized {
+        if let focus = current.focusedWindow, focus.isPlaced ? !isCovered(focusedOutput) : fillsScreen(focus) {
             backend.raise(focus.window)
         }
         lastRaised = layout.raised
@@ -2235,7 +2389,14 @@ final class WindowManager {
 
     private func refreshBars() {
         guard barsEnabled else { return }
-        let bars = Profiler.op("layout") { computeLayout().bars }
+        showBars(Profiler.op("layout") { computeLayout().bars })
+    }
+
+    private var shownBars: [BarSpec] = []
+
+    private func showBars(_ bars: [BarSpec]) {
+        shownBars = bars
+        guard barsEnabled else { return }
         Profiler.op("bars") { titleBars.update(bars: bars, config: config) }
     }
 
@@ -2245,6 +2406,7 @@ final class WindowManager {
         hiddenWindows.insert(window)
         cancelMotion(window)
         assignedFrames[window] = nil
+        if let node = nodes[window], node.nativeFullscreenDisplay != nil { return }
         if let node = nodes[window], node.parent == nil, node.stashedFrame == nil {
             // Without its frame, shoji couldn't move it back.
             guard let frame = temporarilyParked[window] ?? backend.frame(of: window) else { return }
@@ -2460,7 +2622,7 @@ final class WindowManager {
             node.preFullscreenFrame = placed(frame)
             return
         }
-        guard !isParked, let frame = backend.frame(of: window), placed(frame) != frame else { return }
+        guard !isParked, node.nativeFullscreenDisplay == nil, let frame = backend.frame(of: window), placed(frame) != frame else { return }
         backend.setFrame(window, placed(frame))
     }
 
@@ -2635,7 +2797,8 @@ final class WindowManager {
         for node in nodes.values { node.displayID = nil }
         motions.removeAll()
         lastRaised.removeAll()
-        for window in hiddenWindows where !backend.isAppHidden(pid: window.pid) {
+        for window in hiddenWindows
+        where !backend.isAppHidden(pid: window.pid) && nodes[window]?.nativeFullscreenDisplay == nil {
             backend.setPosition(window, parkCorner)
         }
         applyLayout()
@@ -2739,6 +2902,18 @@ final class WindowManager {
         log("workspace: \(target.name)")
     }
 
+    /// Moves the node to the same layer (tiled or floating) of another workspace.
+    private func transfer(_ node: WindowNode, from old: Workspace, to destination: Workspace) {
+        let wasTiled = node.parent != nil
+        old.remove(node)
+        if old.fullscreen === node { old.fullscreen = nil }
+        if wasTiled {
+            insertIntoTree(node, workspace: destination)
+        } else {
+            destination.floating.append(node)
+        }
+    }
+
     /// If the destination is on screen and `takingFocus` is false, focus stays on
     /// this workspace, as in i3, unless the move leaves it empty.
     private func moveFocused(to destination: Workspace, takingFocus: Bool = false) {
@@ -2747,15 +2922,16 @@ final class WindowManager {
             if destination.isEmpty, !isVisible(destination) { workspaces.removeAll { $0 === destination } }
             return
         }
-
-        let wasTiled = node.parent != nil
-        current.remove(node)
-        if wasTiled {
-            insertIntoTree(node, workspace: destination)
-        } else {
-            destination.floating.append(node)
+        // In macOS fullscreen, it can only leave the screen if its app hides.
+        let pid = node.window.pid
+        if node.nativeFullscreenDisplay != nil,
+           isVisible(destination) || isHideResistant(pid) || visibleWindows.contains(where: { $0 !== node && $0.window.pid == pid }) {
+            debugLog("move: NO-OP; \(describe(node)) is in macOS fullscreen and can't leave its display")
+            if destination.isEmpty, !isVisible(destination) { workspaces.removeAll { $0 === destination } }
+            return
         }
-        if current.fullscreen === node { current.fullscreen = nil }
+
+        transfer(node, from: current, to: destination)
 
         // i3: the moved container becomes the destination's focused container.
         destination.recordFocus(node)
@@ -2767,7 +2943,7 @@ final class WindowManager {
             park(node.window)
             expectedFallout.insert(node.window.pid)
         }
-        if !wasTiled { moveFloating(node, to: output(of: destination)) }
+        if node.parent == nil { moveFloating(node, to: output(of: destination)) }
         if isVisible(destination), takingFocus || current.isEmpty {
             focus(node: node)
         } else if let next = current.focusedWindow {
@@ -2955,6 +3131,10 @@ final class WindowManager {
 
     private func fullscreenToggle() {
         guard let node = current.focusedWindow else { return }
+        guard node.nativeFullscreenDisplay == nil else {
+            debugLog("fullscreen: NO-OP; \(describe(node)) is in macOS fullscreen")
+            return
+        }
         if current.fullscreen === node {
             current.fullscreen = nil
         } else {
@@ -2985,12 +3165,15 @@ final class WindowManager {
             if current.fullscreen === node {
                 // The window gets this frame when fullscreen ends.
                 node.preFullscreenFrame = frame
+            } else if node.nativeFullscreenDisplay != nil {
+                node.stashedFrame = frame
             } else {
                 backend.setFrame(node.window, frame)
             }
             assignedFrames[node.window] = nil
         } else {
             node.preFullscreenFrame = nil
+            node.stashedFrame = nil
             insertIntoTree(node, workspace: current)
             setFocusPath(to: node)
         }
@@ -3114,7 +3297,7 @@ final class WindowManager {
     }
 
     private func resizeFloating(_ node: WindowNode, _ arg: ResizeArg) {
-        guard backend.isResizable(node.window), let original = backend.frame(of: node.window) else { return }
+        guard node.nativeFullscreenDisplay == nil, backend.isResizable(node.window), let original = backend.frame(of: node.window) else { return }
         var frame = original
         switch arg {
         case .change(let direction, let grow, let px, _):
@@ -3195,7 +3378,8 @@ final class WindowManager {
     // What every command must leave true once a scheduled relayout has run.
     // They needn't be true while shoji settles after wake.
 
-    /// Only reads shoji's own state, and changes nothing.
+    /// Changes nothing. It reads shoji's state, and for a window in macOS fullscreen
+    /// whether it's on screen.
     func invariantViolations() -> [String] {
         var bad: [String] = []
         func check(_ ok: Bool, _ message: @autoclosure () -> String) {
@@ -3271,6 +3455,11 @@ final class WindowManager {
                   "\(label(window)) is on the visible workspace but marked hidden")
             check(temporarilyParked[window] == nil || appearing.contains(window.pid),
                   "\(label(window)) is on the visible workspace but at parkCorner")
+        }
+        for node in visibleWindows {
+            guard let display = node.nativeFullscreenDisplay, let output = outputs.first(where: { $0.id == display }) else { continue }
+            check(output.visible.allWindows.contains { $0 === node },
+                  "\(describe(node)) is in macOS fullscreen on \(output.name), but its workspace is on another display")
         }
         for (window, motion) in motions {
             check(nodes[window]?.parent != nil && visible.contains(window) && !hiddenWindows.contains(window),
@@ -3355,7 +3544,7 @@ final class WindowManager {
     private func describeTree(_ node: Node, focused: WindowNode?) -> String {
         switch node {
         case let w as WindowNode:
-            return (w === focused ? "*" : "") + describe(w) + (w.minimized ? "(min)" : "")
+            return (w === focused ? "*" : "") + describe(w) + (w.minimized ? "(min)" : "") + (w.nativeFullscreenDisplay.map { "(macOS fullscreen on \($0))" } ?? "")
         case let c as ContainerNode:
             let inner = c.children.map { describeTree($0, focused: focused) }.joined(separator: " ")
             return "\(c.layout.rawValue)[\(inner)]"
@@ -3393,7 +3582,7 @@ final class WindowManager {
         for pid in hiddenApps { backend.unhideApp(pid: pid) }
         let screen = focusedOutput.frame
         var offset: CGFloat = 0
-        for (window, node) in nodes where hiddenWindows.contains(window) {
+        for (window, node) in nodes where hiddenWindows.contains(window) && node.nativeFullscreenDisplay == nil {
             if let stashed = node.stashedFrame {
                 backend.setFrame(window, stashed)
             } else {

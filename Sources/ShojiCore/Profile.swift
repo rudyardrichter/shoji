@@ -326,6 +326,9 @@ final class TimedBackend: WindowBackend {
     func isResizable(_ w: AXWindow) -> Bool { Profiler.op("ax.isResizable", pid: w.pid) { inner.isResizable(w) } }
     func isTransientPopup(_ w: AXWindow) -> Bool { Profiler.op("ax.isTransientPopup", pid: w.pid) { inner.isTransientPopup(w) } }
     func isMinimized(_ w: AXWindow) -> Bool? { Profiler.op("ax.isMinimized", pid: w.pid) { inner.isMinimized(w) } }
+    func nativeFullscreen(of w: AXWindow) -> NativeFullscreen? {
+        Profiler.op("ax.nativeFullscreen", pid: w.pid) { inner.nativeFullscreen(of: w) }
+    }
     func frame(of w: AXWindow) -> CGRect? { Profiler.op("ax.frame", pid: w.pid) { inner.frame(of: w) } }
     func size(of w: AXWindow) -> CGSize? { Profiler.op("ax.size", pid: w.pid) { inner.size(of: w) } }
     func setFrame(_ w: AXWindow, _ rect: CGRect) { Profiler.op("ax.setFrame", pid: w.pid) { inner.setFrame(w, rect) } }

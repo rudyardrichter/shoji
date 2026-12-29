@@ -72,6 +72,12 @@ final class WindowNode: Node {
     var preFullscreenFrame: CGRect?
     /// Cached minimize state, maintained from AX notifications.
     var minimized = false
+    /// The display that the window is in macOS fullscreen on, where shoji can't move
+    /// or resize it; nil if it isn't in macOS fullscreen.
+    var nativeFullscreenDisplay: UInt32?
+    /// Sweeps left in which shoji corrects the frame that the app sets at the end of
+    /// the animation out of macOS fullscreen.
+    var fullscreenExitSweeps = 0
     /// The display that shoji last put the window on as a tile or parked it on;
     /// nil if something else can have moved it.
     var displayID: UInt32?
@@ -81,6 +87,9 @@ final class WindowNode: Node {
     /// For floating windows: whether it moved while the mouse button was down,
     /// until shoji has looked where the user dropped it.
     var wasDragged = false
+
+    /// Whether the layout gives the window a frame.
+    var isPlaced: Bool { !minimized && nativeFullscreenDisplay == nil }
 
     init(window: AXWindow) {
         self.window = window

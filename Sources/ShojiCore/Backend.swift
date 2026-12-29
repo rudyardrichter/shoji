@@ -22,14 +22,21 @@ enum FrameWrite {
     }
 }
 
+/// Whether a window is in macOS fullscreen (the green button), and its frame there.
+enum NativeFullscreen {
+    case off
+    case on(CGRect)
+}
+
 /// The state of apps and windows, read without blocking the main thread.
 struct Survey {
     /// Without the apps that didn't answer.
     var windows: [pid_t: [AXWindow]] = [:]
     var liveness: [AXWindow: WindowLiveness] = [:]
-    /// Without the windows whose app didn't answer, as is `titles`.
+    /// Without the windows whose app didn't answer, as are the two below.
     var minimized: [AXWindow: Bool] = [:]
     var titles: [AXWindow: String] = [:]
+    var nativeFullscreen: [AXWindow: NativeFullscreen] = [:]
 }
 
 /// The calls that shoji didn't make to an app because it was busy.
@@ -93,6 +100,7 @@ protocol WindowBackend: AnyObject {
     /// A popup the app draws as a real window (Chrome's extensions menu).
     func isTransientPopup(_ window: AXWindow) -> Bool
     func isMinimized(_ window: AXWindow) -> Bool?
+    func nativeFullscreen(of window: AXWindow) -> NativeFullscreen?
     func frame(of window: AXWindow) -> CGRect?
     func size(of window: AXWindow) -> CGSize?
     func setFrame(_ window: AXWindow, _ rect: CGRect)
@@ -257,6 +265,9 @@ final class AXBackend: WindowBackend {
     func isResizable(_ window: AXWindow) -> Bool { ask(window.pid, orElse: false) { window.isResizable } }
     func isTransientPopup(_ window: AXWindow) -> Bool { ask(window.pid, orElse: false) { window.isTransientPopup } }
     func isMinimized(_ window: AXWindow) -> Bool? { ask(window.pid, orElse: nil) { window.isMinimized } }
+    func nativeFullscreen(of window: AXWindow) -> NativeFullscreen? {
+        ask(window.pid, orElse: nil) { window.nativeFullscreen }
+    }
     func frame(of window: AXWindow) -> CGRect? {
         busy.frame(of: window) ?? ask(window.pid, orElse: nil) { window.frame }
     }
@@ -323,15 +334,17 @@ final class AXBackend: WindowBackend {
                     let list = ShojiCore.windowsOfApp(pid: pid, timeout: AXTimeouts.inBackground)
                     lock.withLock { survey.windows[pid] = list }
                     for window in byApp[pid] ?? [] {
-                        let (liveness, minimized, title) = AXTimeouts.patiently(window, in: list ?? []) {
+                        let (liveness, minimized, title, fullscreen) = AXTimeouts.patiently(window, in: list ?? []) {
                             let liveness = $0.liveness
-                            return liveness == .alive ? (liveness, $0.isMinimized, $0.title) : (liveness, nil, nil)
+                            return liveness == .alive ? (liveness, $0.isMinimized, $0.title, $0.nativeFullscreen)
+                                : (liveness, nil, nil, nil)
                         }
                         if liveness == .unknown { return }
                         lock.withLock {
                             survey.liveness[window] = liveness
                             survey.minimized[window] = minimized
                             survey.titles[window] = title
+                            survey.nativeFullscreen[window] = fullscreen
                         }
                     }
                 }
